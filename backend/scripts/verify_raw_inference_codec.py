@@ -272,10 +272,19 @@ check("mean keypoint confidence", abs(frames[0].persons[0].box.confidence - 0.5)
 check("and it differs per person", abs(frames[0].persons[1].box.confidence - 0.25) < 1e-6)
 check("an empty frame survives as an empty frame", frames[1].persons == [])
 
-print("the artifact carries no shuttle and no boxes beyond the players")
-# Spec 3: rally_clips is the rally truth for a cloud video. An artifact with a
-# shuttle track is an artifact something could derive rallies from, and the
-# invariant is structural rather than remembered.
+print("replay evidence is optional and synchronized to one-based pose frames")
+_, replay, _ = raw_inference_from_skeleton_frames(
+    SKELETON_FRAMES, fps=30, total_frames=2, video_width=1920, video_height=1080,
+    model_version="cloud:test",
+    replay_shuttles={"0": [122, 39], "1": [127, 45]},
+    replay_boxes={2: [{"x": 122, "y": 44, "confidence": .93}]},
+)
+check("TrackNet starts at zero", replay[0].shuttle == RawShuttle(122, 39, 1.0, True))
+check("No extra offset", replay[1].shuttle.x == 127)
+check("YOLO matches pose frame", replay[0].boxes == [] and
+      replay[1].boxes == [RawBox(2, .93, 122, 44, 122, 44)])
+check("extended RAWI encodes", len(encode(hdr, replay)) > len(encode(hdr, frames)))
+print("old pose-only exports are unchanged")
 check("no shuttle", all(f.shuttle is None for f in frames))
 check("no loose boxes", all(f.boxes == [] for f in frames))
 

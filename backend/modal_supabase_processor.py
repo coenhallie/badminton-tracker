@@ -45,6 +45,7 @@ from raw_inference_codec import (  # noqa: E402
     RawHeader,
     RawKeypoint,
     RawPerson,
+    RawShuttle,
     VERSION as VERSION_RAW_INFERENCE,
     encode as encode_raw_inference,
 )
@@ -222,6 +223,8 @@ def raw_inference_from_skeleton_frames(
     video_height: int,
     model_version: str,
     camera: Optional["CameraMotion"] = None,
+    replay_shuttles: Optional[Dict[str, List[float]]] = None,
+    replay_boxes: Optional[Dict[int, List[Dict[str, Any]]]] = None,
 ) -> Tuple[RawHeader, List[RawFrame], Optional["CameraMotion"]]:
     """Project Phase 2's skeleton frames onto the RawInference wire shape.
 
@@ -237,9 +240,9 @@ def raw_inference_from_skeleton_frames(
       * only the players the identity tracker retained, which is what keeps a
         30-minute match at tens of megabytes rather than a hundred-odd with
         the crowd included;
-      * no shuttle and no boxes, because rally_clips is the rally truth for a
-        cloud video and an artifact carrying a shuttle track is an artifact
-        something could derive a fourth rally list from.
+      * optional measured TrackNet coordinates and YOLO shuttle centres for
+        mobile 3D replay, before court cropping. No filled-in coordinates.
+        This has no effect on rally_clips, the sole source of cloud boundaries.
 
     A player whose keypoint list is not COCO-17 is dropped rather than written
     short: the phone's ground-point gate rejects a short list by size, so a
@@ -304,12 +307,20 @@ def raw_inference_from_skeleton_frames(
                     ],
                 )
             )
+        # Phase 2 increments the counter before emitting its first pose.
+        # TrackNet numbers decoded images from zero. JSON keys are strings.
+        index = int(entry.get("frame") or 0)
+        point = replay_shuttles.get(str(index - 1)) if replay_shuttles else None
+        candidates = replay_boxes.get(index, []) if replay_boxes else []
         frames.append(
             RawFrame(
-                frame=int(entry.get("frame") or 0),
+                frame=index,
                 timestamp=float(entry.get("timestamp") or 0.0),
-                shuttle=None,
-                boxes=[],
+                shuttle=RawShuttle(point[0], point[1], 1.0, True) if point else None,
+                boxes=[
+                    RawBox(2, b["confidence"], b["x"], b["y"], b["x"], b["y"])
+                    for b in candidates
+                ],
                 persons=persons,
             )
         )
@@ -3534,6 +3545,7 @@ with_reid: False
     # exactly as it would in the single-frame path.
     _batch_frames: List[Any] = []
     _batch_pts: List[float] = []
+    replay_boxes: Dict[int, List[Dict[str, Any]]] = {}
     _batch_pose_results: List[Any] = []
     _batch_det_results: List[Any] = []
     _batch_pos = 0
@@ -3544,11 +3556,11 @@ with_reid: False
             _new_frames: List[Any] = []
             _new_pts: List[float] = []
             for _ in range(POSE_BATCH_SIZE):
-                # Read actual presentation timestamp BEFORE reading the frame
-                _pts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
                 _ret, _frame = cap.read()
                 if not _ret:
                     break
+                # OpenCV reports the PTS of the image it just decoded.
+                _pts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
                 _new_frames.append(_frame)
                 _new_pts.append(_pts)
             if not _new_frames:
@@ -3678,6 +3690,11 @@ with_reid: False
                         badminton_detections["shuttlecocks"].append(det_entry)
                     elif class_lower in ["racket", "racquet"] or "racket" in class_lower or "racquet" in class_lower:
                         badminton_detections["rackets"].append(det_entry)
+
+        # Preserve raw candidates for replay before the rally ROI rejects
+        # above-court positions. The legacy loop below replaces this list.
+        if badminton_detections["shuttlecocks"]:
+            replay_boxes[frame_count] = badminton_detections["shuttlecocks"]
 
         # Extract best shuttle position
         shuttle_position = None
@@ -4285,6 +4302,7 @@ with_reid: False
             )
 
     tracking_state: Dict[str, Any] = {
+        "replay_boxes": replay_boxes,
         "player_positions": player_positions,
         "player_distances": player_distances,
         "player_speeds": player_speeds,
@@ -4803,6 +4821,13 @@ async def _process_video_worker(
         # 3. TrackNet shuttle tracking (full-video pass)
         # ------------------------------------------------------------------
         tracknet_positions, tracknet_available = await _run_tracknet_pass(video_path, send_log)
+        # Keep direct detections apart from optional gap filling and fusion.
+        # This temporary field travels only from Phase 1 to the RAWI encoder.
+        replay_shuttles = {
+            str(i): [float(p["x"]), float(p["y"])]
+            for i, p in tracknet_positions.items()
+            if p.get("visible") and p.get("measured")
+        }
         tracknet_time = time.time() - phase_start
         mem_mb = get_memory_mb()
         await send_log(
@@ -4986,6 +5011,7 @@ async def _process_video_worker(
         # Per-frame skeleton/analytics payload is deferred to Phase 2.
         phase1_results = {
             "phase": "phase1",
+            "replay_shuttles": replay_shuttles,
             "pipeline_variant": pipeline_variant,
             "rallies": detected_rallies,
             "shuttle_positions": shuttle_positions,
@@ -5640,6 +5666,8 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
                 video_height=height,
                 model_version=f"cloud:{POSE_MODEL_NAME}:{WORKER_REVISION}",
                 camera=tracking_state.get("camera_motion"),
+                replay_shuttles=phase1_results.get("replay_shuttles"),
+                replay_boxes=tracking_state.get("replay_boxes"),
             )
             pose_blob = encode_raw_inference(pose_header, pose_frames, camera=pose_camera)
             poses_frame_count = len(pose_frames)

@@ -167,6 +167,8 @@ class TrackNetInference:
 
         del bg_frame
 
+        # Only direct heatmap observations may constrain a physical flight.
+        measured = {i for i, point in raw_coords.items() if point["visible"]}
         # Step 3: Run InpaintNet for gap filling
         if self.inpaintnet is not None:
             log("[TrackNet] Step 3/3: Running trajectory inpainting...")
@@ -179,6 +181,7 @@ class TrackNetInference:
                 positions[frame_num] = {
                     "x": coord["x"] * w_scale,
                     "y": coord["y"] * h_scale,
+                    "measured": frame_num in measured,
                     "visible": True,
                 }
             else:
