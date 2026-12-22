@@ -16,10 +16,11 @@ Per identity slot (the identity tracker's player 0 and player 1):
     ZOOM_IMGSZ. Only the one detection that continues them is kept.
   * Find: a slot empty for LOST_FRAMES frames (or never filled) gets its half
     of the court searched, the half plus SEARCH_MARGIN_M with room above for a
-    jumping player, run at SEARCH_SCALE of its size. Only someone whose ankles
-    stand inside that half's court lines, or within ACQUIRE_MARGIN_M of them, is
-    adopted: the umpire and bystanders stand further out, and adopting one would
-    be followed from then on.
+    jumping player, enlarged until a player at its far edge is tall enough for
+    the pose model (search_imgsz). Only someone whose ankles stand inside that
+    half's court lines, or within ACQUIRE_MARGIN_M of them, is adopted: the
+    umpire and bystanders stand further out, and adopting one would be followed
+    from then on.
 
 What the zoom keeps is merged into the frame's detections (merge), and the
 loop's own filters and identity tracker still decide who is who. The zoom
@@ -80,8 +81,16 @@ ACQUIRE_MARGIN_M = 0.5
 SEARCH_MARGIN_M = 2.0
 SEARCH_HEADROOM_M = 2.5
 SEARCH_PAD_PX = 20.0
-SEARCH_SCALE = 1.5
+# A search enlarges its region until a standing player at the region's far edge
+# is this tall at the model's input, and never by less than SEARCH_MIN_SCALE.
+# Measured 2026-12-22 on a 640x368 copy of a hall recording (badminton-3min, the
+# far player about 48 px from face to ankles), on 162 frames: enlarged 1.5x the
+# model found him in none, 2x in 6, and in 93 at each of 2.6x, 2.85x (what this
+# height gives there) and 3.0x.
+SEARCH_PLAYER_PX = 145.0
+SEARCH_MIN_SCALE = 1.5
 SEARCH_MAX_IMGSZ = 1920
+PLAYER_HEIGHT_M = 1.7
 SEARCH_BACKOFF_S = 1.0
 SEARCH_BACKOFF_EVERY = 5
 
@@ -224,25 +233,34 @@ def follow_window(last_box: Box, frame_w: int, frame_h: int, empty_frames: int =
     return _clip(cx - w / 2, cy - wh / 2, cx + w / 2, cy + wh / 2, frame_w, frame_h)
 
 
+def _searched_rows(side: str) -> Tuple[float, float]:
+    """The far and near edge of a slot's searched half, in metres along the court."""
+    if side == "top":
+        return -SEARCH_MARGIN_M, COURT_LENGTH_M / 2
+    return COURT_LENGTH_M / 2, COURT_LENGTH_M + SEARCH_MARGIN_M
+
+
+def _court_to_frame(court: CourtFrame, camera_now: Optional[np.ndarray], c: Sequence[float]) -> np.ndarray:
+    p = court.to_marking(c)
+    return p if camera_now is None else _apply(np.asarray(camera_now, float), float(p[0]), float(p[1]))
+
+
+def far_edge_px_per_m(court: CourtFrame, side: str, camera_now: Optional[np.ndarray]) -> float:
+    """Frame pixels per metre along the far edge of the searched half: the scale of the smallest player there."""
+    y_far, _ = _searched_rows(side)
+    a = _court_to_frame(court, camera_now, (COURT_WIDTH_M / 2 - 0.5, y_far))
+    b = _court_to_frame(court, camera_now, (COURT_WIDTH_M / 2 + 0.5, y_far))
+    return float(np.hypot(*(b - a)))
+
+
 def search_region(court: CourtFrame, side: str, camera_now: Optional[np.ndarray],
                   frame_w: int, frame_h: int) -> Optional[Rect]:
     """The slot's half plus SEARCH_MARGIN_M, with SEARCH_HEADROOM_M above its far edge, in frame pixels."""
     m = SEARCH_MARGIN_M
-    if side == "top":
-        y_far, y_near = -m, COURT_LENGTH_M / 2
-    else:
-        y_far, y_near = COURT_LENGTH_M / 2, COURT_LENGTH_M + m
+    y_far, y_near = _searched_rows(side)
     corners = [(-m, y_far), (COURT_WIDTH_M + m, y_far), (COURT_WIDTH_M + m, y_near), (-m, y_near)]
-    cam = np.eye(3) if camera_now is None else np.asarray(camera_now, float)
-
-    def to_frame(c):
-        p = court.to_marking(c)
-        return _apply(cam, float(p[0]), float(p[1]))
-
-    px = np.array([to_frame(c) for c in corners])
-    a = to_frame((COURT_WIDTH_M / 2 - 0.5, y_far))
-    b = to_frame((COURT_WIDTH_M / 2 + 0.5, y_far))
-    headroom = SEARCH_HEADROOM_M * float(np.hypot(*(b - a)))
+    px = np.array([_court_to_frame(court, camera_now, c) for c in corners])
+    headroom = SEARCH_HEADROOM_M * far_edge_px_per_m(court, side, camera_now)
     rect = _clip(px[:, 0].min() - SEARCH_PAD_PX, px[:, 1].min() - headroom - SEARCH_PAD_PX,
                  px[:, 0].max() + SEARCH_PAD_PX, px[:, 1].max() + SEARCH_PAD_PX, frame_w, frame_h)
     if rect.width < 32 or rect.height < 32:
@@ -250,9 +268,14 @@ def search_region(court: CourtFrame, side: str, camera_now: Optional[np.ndarray]
     return rect
 
 
-def search_imgsz(rect: Rect) -> int:
-    """SEARCH_SCALE of the region's long side, in multiples of 32, at most SEARCH_MAX_IMGSZ."""
-    size = int(math.ceil(SEARCH_SCALE * max(rect.width, rect.height) / 32.0) * 32)
+def search_imgsz(rect: Rect, px_per_m: float) -> int:
+    """The model input size that makes a player at the region's far edge SEARCH_PLAYER_PX tall.
+
+    `px_per_m` is far_edge_px_per_m. In multiples of 32, at least
+    SEARCH_MIN_SCALE of the region's long side and at most SEARCH_MAX_IMGSZ.
+    """
+    scale = max(SEARCH_MIN_SCALE, SEARCH_PLAYER_PX / (PLAYER_HEIGHT_M * px_per_m))
+    size = int(math.ceil(scale * max(rect.width, rect.height) / 32.0) * 32)
     return min(SEARCH_MAX_IMGSZ, size)
 
 
@@ -435,7 +458,8 @@ class PlayerZoom:
                 continue
             rect = search_region(self.court, side, camera_now, self.frame_w, self.frame_h)
             if rect is not None:
-                requests.append(ZoomRequest(pid, side, "search", rect, search_imgsz(rect)))
+                imgsz = search_imgsz(rect, far_edge_px_per_m(self.court, side, camera_now))
+                requests.append(ZoomRequest(pid, side, "search", rect, imgsz))
         return requests
 
     def pick(self, request: ZoomRequest, dets: Sequence[Detection],

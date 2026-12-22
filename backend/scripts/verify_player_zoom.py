@@ -15,7 +15,7 @@ into the frame's detections for the loop's own filters to judge.
 Sections:
   1. follow_window: size, minimum, clipping, growth while empty.
   2. search_region on aSASa's marks, through an identity and a moving camera;
-     search_imgsz.
+     the size a search runs at, on aSASa and on a 640x368 video.
   3. pick_follow: nearest continuing person, on the slot's side, read in the
      marking frame through a non-identity camera.
   4. pick_search: inside the court lines (within ACQUIRE_MARGIN_M) only, most
@@ -52,7 +52,6 @@ from player_zoom import (  # noqa: E402
     merge,
     pick_follow,
     pick_search,
-    search_imgsz,
     search_region,
 )
 
@@ -78,10 +77,37 @@ ASASA = {
 FW, FH = 1920, 1080
 COURT = CourtFrame.from_marks(ASASA)
 IDENTITY = np.eye(3)
+# The marks of a hall recording (badminton-3min) on a 640x368 copy of it.
+SMALL = {
+    "top_left": [220.0, 210.578], "top_right": [420.667, 210.578],
+    "bottom_right": [552.667, 349.941], "bottom_left": [89.333, 349.941],
+    "net_left": [180.0, 252.830], "net_right": [460.667, 252.830],
+}
+SW, SH = 640, 368
 
 
 def shift(dx: float, dy: float = 0.0) -> np.ndarray:
     return np.array([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]])
+
+
+def search(court, side: str, camera, fw: int, fh: int):
+    """The search an empty slot's half gets, or None."""
+    plan = PlayerZoom(court, fw, fh, fps=30.0).plan({0: "top", 1: "bottom"}, camera, marks_describe_frame=True)
+    return next((q for q in plan if q.side == side and q.kind == "search"), None)
+
+
+def enlargement(q) -> float:
+    return q.imgsz / max(q.rect.width, q.rect.height)
+
+
+def standing_px(court, camera, y_m: float) -> float:
+    """1.7 m in frame pixels at `y_m` along the court, on the ground's own scale there."""
+    ends = []
+    for x_m in (2.55, 3.55):
+        x, y = court.to_marking((x_m, y_m))
+        v = np.asarray(camera) @ np.array([x, y, 1.0])
+        ends.append(v[:2] / v[2])
+    return 1.7 * float(np.hypot(*(ends[1] - ends[0])))
 
 
 def person(ankle_x: float, ankle_y: float, height: float = 115.0, conf: float = 0.9,
@@ -118,14 +144,37 @@ r = search_region(COURT, "top", IDENTITY, FW, FH)
 check("far half plus 2 m, with headroom (the /tmp/asasa crop 295,386..1384,683 within 25 px)",
       r is not None and abs(r.x0 - 295) <= 25 and abs(r.x1 - 1384) <= 25
       and abs(r.y0 - 386) <= 25 and abs(r.y1 - 683) <= 25, str(r))
-check("search_imgsz is 1.5x the long side, a multiple of 32",
-      r is not None and search_imgsz(r) % 32 == 0 and abs(search_imgsz(r) - 1.5 * r.width) <= 32, str(search_imgsz(r)))
+q = search(COURT, "top", IDENTITY, FW, FH)
+check("a far player already tall enough at 1.5x: 1.5x the long side, a multiple of 32",
+      q is not None and q.imgsz % 32 == 0 and 0 <= q.imgsz - 1.5 * q.rect.width <= 32, str(q))
 moved = search_region(COURT, "top", shift(100.0), FW, FH)
 check("a camera that moved 100 px right moves the region 100 px right",
       moved is not None and abs(moved.x0 - (r.x0 + 100)) <= 2 and abs(moved.x1 - (r.x1 + 100)) <= 2, str(moved))
 near = search_region(COURT, "bottom", IDENTITY, FW, FH)
 check("the near half reaches the frame's bottom and is clipped to it", near is not None and near.y1 == FH, str(near))
-check("search_imgsz never above 1920", near is not None and search_imgsz(near) <= 1920, str(search_imgsz(near)))
+q = search(COURT, "bottom", IDENTITY, FW, FH)
+check("a search never runs above 1920", q is not None and q.imgsz == 1920, str(q))
+small = CourtFrame.from_marks(SMALL)
+q = search(small, "top", IDENTITY, SW, SH)
+# Far edge of the search: 2 m behind the far baseline, as the region is.
+tall = standing_px(small, IDENTITY, -2.0) * enlargement(q)
+check("640x368: a standing player at the far edge of the search is about 145 px at the model's input",
+      145.0 <= tall <= 145.0 * 1.05, f"{tall:.0f} px, {q}")
+check("and the size is still a multiple of 32", q.imgsz % 32 == 0, str(q))
+q = search(small, "bottom", IDENTITY, SW, SH)
+tall = standing_px(small, IDENTITY, 6.7) * enlargement(q)
+check("640x368: the near half is sized for a player at the net, its far edge",
+      145.0 <= tall <= 145.0 * 1.05, f"{tall:.0f} px, {q}")
+closer = np.array([[1.4, 0.0, -0.4 * 320.0], [0.0, 1.4, -0.4 * 210.0], [0.0, 0.0, 1.0]])
+q = search(small, "top", closer, SW, SH)
+tall = standing_px(small, closer, -2.0) * enlargement(q)
+check("a camera that zoomed in since the marks needs less: the player is measured in this frame",
+      145.0 <= tall <= 145.0 * 1.05, f"{tall:.0f} px, {q}")
+tiny = CourtFrame.from_marks({k: [v[0] / 2, v[1] / 2] for k, v in SMALL.items()})
+q = search(tiny, "top", IDENTITY, SW // 2, SH // 2)
+tall = standing_px(tiny, IDENTITY, -2.0) * enlargement(q)
+check("320x184: the same court at half the resolution, the same height at the model's input",
+      145.0 <= tall <= 145.0 * 1.05, f"{tall:.0f} px, {q}")
 check("a half the camera shows none of gives no region", search_region(COURT, "top", shift(5000.0), FW, FH) is None)
 
 print("3. pick_follow")
