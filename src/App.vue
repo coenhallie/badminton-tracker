@@ -228,14 +228,12 @@ const inRallyShotSegments = computed(() => {
   return kept
 })
 
-// Playback view mode: 'video' = real video + overlays (default),
-// 'court' = synthetic court redrawn from keypoints + overlays.
-// Only available when manual keypoints are set.
-const viewMode = ref<'video' | 'court'>('video')
+const viewMode = ref<'video' | 'court' | '3d'>('video')
+const miniCourtVisible = computed(() => showMiniCourt.value && viewMode.value !== '3d')
 
 // Guard: if keypoints get cleared while viewing court mode, snap back to video.
 watch(manualCourtKeypoints, (kp) => {
-  if (kp === null && viewMode.value === 'court') {
+  if (kp === null && viewMode.value !== 'video') {
     viewMode.value = 'video'
   }
 })
@@ -978,6 +976,9 @@ async function hydrateFromExistingVideo() {
     case 'completed': {
       const loaded = await loadCompletedResults(uploadedVideo.value.video_id)
       currentState.value = loaded ? 'results' : 'error'
+      if (loaded && manualCourtKeypoints.value && new URLSearchParams(location.search).get('view') === '3d') {
+        viewMode.value = '3d'
+      }
       if (!loaded) errorMessage.value = 'Could not load stored results for this video'
       break
     }
@@ -1685,7 +1686,7 @@ watch(videoSectionRef, () => {
             </div>
           </Transition>
 
-          <div class="results-content" :class="{ 'with-minicourt': showMiniCourt }">
+          <div class="results-content" :class="{ 'with-minicourt': miniCourtVisible }">
             <div class="mode-selector view-mode-selector">
               <span class="mode-label">Playback View</span>
               <div class="mode-options">
@@ -1709,6 +1710,15 @@ watch(videoSectionRef, () => {
                   <span class="mode-title">Court</span>
                   <span class="mode-desc">Synthetic court with skeleton + shuttle trail</span>
                 </button>
+                <button
+                  type="button" class="mode-option" :class="{ active: viewMode === '3d' }"
+                  :aria-pressed="viewMode === '3d'" :disabled="!manualCourtKeypoints"
+                  :title="manualCourtKeypoints ? 'Compare video and reconstructed flight' : 'Set court keypoints to enable'"
+                  @click="viewMode = '3d'"
+                >
+                  <span class="mode-title">3D Replay</span>
+                  <span class="mode-desc">{{ manualCourtKeypoints ? 'Video with an interactive 3D court' : 'Requires marked court corners' }}</span>
+                </button>
               </div>
             </div>
             <div class="video-with-minicourt">
@@ -1730,6 +1740,8 @@ watch(videoSectionRef, () => {
                   :show-shuttle-tracking="showShuttleTracking"
                   :court-keypoints="courtCornersForMiniCourt"
                   :view-mode="viewMode"
+                  :replay-analysis="analysisResult"
+                  :replay-rallies="detectedRallies"
                   :manual-court-keypoints="manualCourtKeypoints"
                   :video-fps="analysisResult?.fps ?? 30"
                   :shot-summary-segment="currentShotSegment"
@@ -1742,7 +1754,7 @@ watch(videoSectionRef, () => {
 
               <!-- Mini Court Panel (hidden in rally-only mode) -->
               <Transition name="slide-fade">
-                <div v-if="showMiniCourt" class="minicourt-section">
+                <div v-if="miniCourtVisible" class="minicourt-section">
                   <MiniCourt
                     :court-corners="courtCornersForMiniCourt"
                     :players="videoPlaybackStarted ? currentPlayers : []"
@@ -3145,6 +3157,7 @@ a:hover {
 
 .results-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 32px;
 }
 
@@ -3521,6 +3534,14 @@ a:hover {
 .mode-option:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+.mode-title { font-weight: 600; }
+.mode-desc { font-size: 0.82rem; color: var(--color-text-secondary); }
+@media (max-width: 680px) {
+  .mode-option { padding: 10px 4px; align-items: center; font-size: 0.82rem; }
+  .mode-desc { display: none; }
+  .mode-selector { margin-bottom: 0; }
 }
 
 </style>

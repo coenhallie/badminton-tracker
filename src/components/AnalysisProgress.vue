@@ -234,6 +234,9 @@ watch(videoStatus, async (newStatus) => {
 
         const analysisResult: AnalysisResult = {
           video_id: props.videoId,
+          video_width: results.video_width as number | undefined,
+          video_height: results.video_height as number | undefined,
+          shuttle_positions: results.shuttle_positions as AnalysisResult['shuttle_positions'],
           duration: (results.duration as number) ?? 0,
           fps: (results.fps as number) ?? 0,
           total_frames: (results.total_frames as number) ?? 0,

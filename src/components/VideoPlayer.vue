@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch, computed, shallowRef, nextTick, toRef, inject, type Ref } from 'vue'
-import type { SkeletonFrame, FramePlayer, Keypoint, BadmintonDetections, BoundingBoxDetection, ExtendedCourtKeypoints } from '@/types/analysis'
+import { ref, onMounted, onUnmounted, watch, computed, shallowRef, nextTick, toRef, inject, defineAsyncComponent, type Ref } from 'vue'
+import type { AnalysisResult, Rally, SkeletonFrame, FramePlayer, Keypoint, BadmintonDetections, BoundingBoxDetection, ExtendedCourtKeypoints } from '@/types/analysis'
 import { SKELETON_CONNECTIONS, PLAYER_COLORS } from '@/types/analysis'
 import { PLAYER_LABELS_KEY } from '@/composables/usePlayerLabels'
 import PoseOverlay from './PoseOverlay.vue'
@@ -12,6 +12,11 @@ import { useVideoExport } from '@/composables/useVideoExport'
 import { useViewportCamera } from '@/composables/useViewportCamera'
 import { computeHomographyFromKeypoints, applyHomography } from '@/utils/homography'
 import { legStretchMeters } from '@/utils/bodyAngles'
+import { mediaOffset, presentationTime } from '@/utils/mediaTime'
+import { videoTrail } from '@/replay/tracks'
+import { useCourtReplay } from '@/composables/useCourtReplay'
+
+const CourtReplay = defineAsyncComponent(() => import('./CourtReplay.vue'))
 
 // =============================================================================
 // PERFORMANCE OPTIMIZATION: Debug mode flag
@@ -288,7 +293,9 @@ const props = defineProps<{
   heatmapFrameRange?: { start: number; end: number } | null
   courtKeypoints?: number[][] | null
   manualCourtKeypoints?: ExtendedCourtKeypoints | null
-  viewMode?: 'video' | 'court'
+  viewMode?: 'video' | 'court' | '3d'
+  replayAnalysis?: AnalysisResult
+  replayRallies?: Rally[]
   videoFps?: number
   shotSummarySegment?: ShotMovementSegmentWithPeaks | null
   shotSummaryCountdown?: number
@@ -314,6 +321,8 @@ const emit = defineEmits<{
 }>()
 
 const videoRef = ref<HTMLVideoElement | null>(null)
+const videoSize = ref({ width: 0, height: 0 })
+const { replay, failed: replayFailed } = useCourtReplay(props, () => videoSize.value)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const containerRef = ref<HTMLDivElement | null>(null)
 
@@ -503,6 +512,7 @@ const showControls = ref(true)
 // Performance optimization: Pre-built index for O(1) frame lookup
 const frameIndex = shallowRef<Map<number, number>>(new Map())
 const timestampIndex = shallowRef<number[]>([])
+const replayTime = computed(() => presentationTime(timestampIndex.value, currentTime.value, 0, props.videoFps || 30))
 
 // Smoothing state for Kalman-like filtering
 interface SmoothState {
@@ -562,14 +572,7 @@ watch(() => props.skeletonData, (newData) => {
   // New backend uses actual PTS from the video container (starts at ~0).
   // If the first frame's timestamp is suspiciously close to 1/fps, shift all
   // timestamps back so the first frame aligns with video currentTime = 0.
-  const firstTs = newData[0]!.timestamp
-  let timeOffset = 0
-  if (newData.length >= 2 && firstTs > 0.001) {
-    const frameDuration = newData[1]!.timestamp - newData[0]!.timestamp
-    if (frameDuration > 0 && Math.abs(firstTs - frameDuration) / frameDuration < 0.2) {
-      timeOffset = firstTs
-    }
-  }
+  const timeOffset = mediaOffset(newData)
 
   newData.forEach((frame, idx) => {
     fIndex.set(frame.frame, idx)
@@ -861,7 +864,8 @@ const TIME_UPDATE_THROTTLE_MS = 50 // Emit at most every 50ms (20fps)
 
 function handleTimeUpdate() {
   if (!videoRef.value) return
-  currentTime.value = videoRef.value.currentTime
+  // During playback the frame callback owns the presentation timestamp.
+  if (props.viewMode !== '3d' || !isPlaying.value || videoRef.value.seeking) currentTime.value = videoRef.value.currentTime
   
   // Throttle emit to parent - prevents excessive React re-renders
   const now = performance.now()
@@ -875,7 +879,17 @@ function handleTimeUpdate() {
 function handleLoadedMetadata() {
   if (!videoRef.value) return
   duration.value = videoRef.value.duration
+  videoSize.value = { width: videoRef.value.videoWidth, height: videoRef.value.videoHeight }
   resizeCanvas()
+}
+
+function handleSeeked() {
+  if (!videoRef.value || props.viewMode !== '3d') return
+  currentTime.value = videoRef.value.currentTime
+  lastFrameNumber = -1
+  drawOverlay()
+  emit('timeUpdate', currentTime.value)
+  emit('frameUpdate', currentFrame.value)
 }
 
 function handleSeek(event: MouseEvent) {
@@ -940,7 +954,10 @@ function stepFrames(frames: number) {
   if (!v || isExporting.value) return
   if (!v.paused) v.pause()
   const fps = props.videoFps && props.videoFps > 0 ? props.videoFps : 30
-  v.currentTime = Math.max(0, Math.min(duration.value, v.currentTime + frames / fps))
+  const target = props.viewMode === '3d'
+    ? presentationTime(timestampIndex.value, v.currentTime, frames, fps)
+    : v.currentTime + frames / fps
+  v.currentTime = Math.max(0, Math.min(duration.value, target))
 }
 
 function showControlsTemporarily() {
@@ -962,23 +979,21 @@ const SHUTTLE_TRAIL_LENGTH = 20
 
 function drawShuttleTrail(
   ctx: CanvasRenderingContext2D,
-  currentFrameData: SkeletonFrame,
+  currentFrameData: SkeletonFrame | null,
   scaleX: number,
   scaleY: number
 ) {
-  if (!props.skeletonData || props.skeletonData.length === 0) return
-  if (!currentFrameData.shuttle_position) return
-
-  const currentFrameNum = currentFrameData.frame
   const trailPositions: { x: number; y: number; source?: 'tracknet' | 'yolo' }[] = []
-
-  const currentIdx = frameIndex.value.get(currentFrameNum)
-  if (currentIdx === undefined) return
-
-  for (let i = currentIdx; i >= Math.max(0, currentIdx - SHUTTLE_TRAIL_LENGTH); i--) {
-    const frame = props.skeletonData[i]
-    if (frame?.shuttle_position) {
-      trailPositions.unshift(frame.shuttle_position)
+  if (props.viewMode === '3d') {
+    if (!replay.value) return
+    trailPositions.push(...videoTrail(replay.value, replayTime.value, SHUTTLE_TRAIL_LENGTH))
+  } else {
+    if (!props.skeletonData || !currentFrameData?.shuttle_position) return
+    const currentIdx = frameIndex.value.get(currentFrameData.frame)
+    if (currentIdx === undefined) return
+    for (let i = currentIdx; i >= Math.max(0, currentIdx - SHUTTLE_TRAIL_LENGTH); i--) {
+      const frame = props.skeletonData[i]
+      if (frame?.shuttle_position) trailPositions.unshift(frame.shuttle_position)
     }
   }
 
@@ -986,7 +1001,8 @@ function drawShuttleTrail(
 
   const totalPoints = trailPositions.length
   const current = trailPositions[totalPoints - 1]!
-  const trailColor = current.source === 'tracknet' ? SHUTTLE_TRACKNET_COLOR : SHUTTLE_YOLO_COLOR
+  const trailColor = props.viewMode === '3d' ? '#F9FF88'
+    : current.source === 'tracknet' ? SHUTTLE_TRACKNET_COLOR : SHUTTLE_YOLO_COLOR
 
   if (totalPoints >= 2) {
     // White outline pass for contrast against any background
@@ -1107,7 +1123,7 @@ function drawOverlay(exactFrame?: SkeletonFrame | null) {
   const hasHeatmapToRender = props.showHeatmap && props.skeletonData && props.skeletonData.length > 0
   const hasFrameToRender = frame && (props.showSkeleton || props.showBoundingBoxes || props.showShuttleTracking)
   
-  if (!frame && !hasHeatmapToRender) {
+  if (!frame && !hasHeatmapToRender && props.viewMode !== '3d') {
     if (DEBUG_MODE) console.log('[Overlay Debug] No current skeleton frame and no heatmap')
     return
   }
@@ -1129,7 +1145,7 @@ function drawOverlay(exactFrame?: SkeletonFrame | null) {
   // PERFORMANCE OPTIMIZATION: Skip rendering if nothing has changed.
   // During playback, interpolated frames have continuously changing positions
   // so we always redraw. When paused (no exactFrame), skip if same frame number.
-  if (frame && !hasHeatmapToRender) {
+  if (frame && !hasHeatmapToRender && props.viewMode !== '3d') {
     if (exactFrame === undefined) {
         if (frame.frame === lastFrameNumber) return
     } else {
@@ -1224,7 +1240,7 @@ function drawOverlay(exactFrame?: SkeletonFrame | null) {
   // Skipped in court view — SyntheticCourtView draws its own (cleaner) trail
   // designed for the synthetic-court background, and we don't want both
   // trails overlapping.
-  if (props.showShuttleTracking && frame && props.viewMode !== 'court') {
+  if (props.showShuttleTracking && props.viewMode !== 'court') {
     drawShuttleTrail(ctx, frame, scaleX, scaleY)
   }
 
@@ -1897,6 +1913,10 @@ watch(followedPlayerId, () => {
 // view. The skeleton canvas always applies camera.applyToContext before
 // drawing, so a leftover zoom/pan would keep the bones scaled up relative
 // to the real video, creating a visible mis-registration.
+watch(replay, () => {
+  if (props.viewMode === '3d' && !isPlaying.value) drawOverlay()
+})
+
 watch(() => props.viewMode, (mode) => {
   if (mode !== 'court') {
     followedPlayerId.value = null
@@ -2049,18 +2069,25 @@ defineExpose({
   <div
     ref="containerRef"
     class="video-player"
+    :class="{ 'split-replay': viewMode === '3d' }"
     @mousemove="showControlsTemporarily"
     @mouseleave="isPlaying && (showControls = false)"
   >
+    <div v-if="viewMode === '3d'" class="footage-title">
+      <strong>Match video</strong>
+      <span>{{ (videoFps || 30).toFixed(2) }} fps</span>
+    </div>
     <div class="video-wrapper">
       <video
         ref="videoRef"
         :src="videoUrl"
+        playsinline
         crossorigin="anonymous"
         :class="{ 'video-dimmed': showHeatmap, 'video-hidden': viewMode === 'court' }"
         @play="handlePlay"
         @pause="handlePause"
         @timeupdate="handleTimeUpdate"
+        @seeked="handleSeeked"
         @loadedmetadata="handleLoadedMetadata"
         @click="!isExporting && togglePlay()"
       />
@@ -2075,7 +2102,7 @@ defineExpose({
         :camera="camera"
       />
       <canvas
-        v-if="(showSkeleton || showBoundingBoxes || showHeatmap) && skeletonData"
+        v-if="(showSkeleton || showBoundingBoxes || showHeatmap || showShuttleTracking) && skeletonData"
         ref="canvasRef"
         class="skeleton-canvas"
       />
@@ -2105,6 +2132,11 @@ defineExpose({
       />
     </div>
 
+    <div v-if="viewMode === '3d'" class="replay-note">
+      Height and depth are estimated from one camera. Gaps indicate insufficient tracking.
+    </div>
+    <CourtReplay v-if="viewMode === '3d'" :replay="replay" :failed="replayFailed" :time="replayTime"
+      :display-id="pidDisplayFor" :label-for="pidLabelFor" @seek="seekTo" />
     <div class="controls" :class="{ visible: showControls || !isPlaying }">
       <div class="progress-bar" @click="handleSeek">
         <div class="progress-bg">
@@ -2139,6 +2171,15 @@ defineExpose({
               <text x="8" y="15" font-size="7" fill="currentColor" stroke="none">10</text>
             </svg>
           </button>
+
+          <template v-if="viewMode === '3d'">
+            <button class="control-btn" title="Previous frame" aria-label="Previous frame" @click="stepFrames(-1)">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 4h2v16H5zM19 4 8 12l11 8z"/></svg>
+            </button>
+            <button class="control-btn" title="Next frame" aria-label="Next frame" @click="stepFrames(1)">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 4h2v16h-2zM5 4l11 8-11 8z"/></svg>
+            </button>
+          </template>
 
           <div class="volume-control">
             <button class="control-btn" @click="toggleMute" :title="isMuted ? 'Unmute' : 'Mute'">
@@ -2250,6 +2291,48 @@ defineExpose({
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
+}
+
+.video-player.split-replay {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: 46px auto 46px auto;
+  column-gap: 1px;
+  max-width: none;
+  background: #25323b;
+  color: #f5faf8;
+  align-content: center;
+}
+.split-replay:fullscreen { overflow-y: auto; background: #060e14; }
+.split-replay .video-wrapper { grid-area: 2 / 1; background: #05090d; }
+.split-replay :deep(.court-replay) { grid-area: 1 / 2 / 4; }
+.footage-title, .replay-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  background: #101a21;
+  font: 500 14px/1.4 system-ui, sans-serif;
+}
+.footage-title { grid-area: 1 / 1; }
+.replay-note { grid-area: 3 / 1; }
+.footage-title span, .replay-note { font-size: 12px; color: #a0b4c0; }
+.split-replay .controls { position: relative; grid-area: 4 / 1 / 5 / -1; opacity: 1; padding: 7px 14px 12px; background: #0a1218; }
+.split-replay .controls-row { flex-wrap: wrap; gap: 8px; }
+@media (max-width: 980px) {
+  .video-player.split-replay { display: flex; flex-direction: column; justify-content: safe center; }
+  .split-replay > * { flex-shrink: 0; }
+  .footage-title { height: 40px; }
+  .replay-note { order: 2; padding: 8px 12px; }
+  .split-replay .controls { order: 1; }
+}
+@media (max-width: 740px) {
+  .split-replay .volume-control, .split-replay [title$="10s"] { display: none; }
+  .split-replay .controls { padding: 3px 6px 8px; }
+  .split-replay .controls-left, .split-replay .controls-right { gap: 2px; justify-content: space-between; flex: 1 0 100%; }
+  .split-replay .time-display { font-size: 12px; }
+  .split-replay .rate-btn { padding: 6px 4px; }
+  .split-replay .control-btn { width: 29px; }
 }
 
 video {

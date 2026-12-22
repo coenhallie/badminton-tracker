@@ -241,7 +241,8 @@ def raw_inference_from_skeleton_frames(
         30-minute match at tens of megabytes rather than a hundred-odd with
         the crowd included;
       * optional measured TrackNet coordinates and YOLO shuttle centres for
-        mobile 3D replay, before court cropping. No filled-in coordinates.
+        mobile replay. Versioned tracks include only selected observations
+        and their corroborating boxes. No filled-in coordinates.
         This has no effect on rally_clips, the sole source of cloud boundaries.
 
     A player whose keypoint list is not COCO-17 is dropped rather than written
@@ -316,7 +317,9 @@ def raw_inference_from_skeleton_frames(
             RawFrame(
                 frame=index,
                 timestamp=float(entry.get("timestamp") or 0.0),
-                shuttle=RawShuttle(point[0], point[1], 1.0, True) if point else None,
+                shuttle=RawShuttle(
+                    point[0], point[1], point[2] if len(point) > 2 else 1.0, True,
+                ) if point else None,
                 boxes=[
                     RawBox(2, b["confidence"], b["x"], b["y"], b["x"], b["y"])
                     for b in candidates
@@ -2265,6 +2268,7 @@ async def _download_video_to_cache(
 async def _run_tracknet_pass(
     video_path: "Path",
     send_log,
+    shuttle_tracker=None,
 ) -> Tuple[Dict[int, Dict[str, Any]], bool]:
     """
     Run TrackNetV3 shuttle tracking over the full video.
@@ -2301,19 +2305,21 @@ async def _run_tracknet_pass(
         )
         await send_log("TrackNetV3 loaded, running shuttle tracking pass...", "info", "model")
 
-        # Sync log callback for TrackNet progress (track_video is synchronous).
-        _loop = asyncio.get_event_loop()
+        # The synchronous inference loop must not re-enter the running event loop.
+        loop = asyncio.get_running_loop()
 
         def tracknet_log(msg: str):
-            _loop.run_until_complete(send_log(msg, "info", "model"))
+            asyncio.run_coroutine_threadsafe(send_log(msg, "info", "model"), loop).result(timeout=15)
 
-        tracknet_positions = tracker.track_video(
+        tracknet_positions = await asyncio.to_thread(
+            tracker.track_video,
             str(video_path),
             # 32 sequences/batch × seq_len=8 = 256 frames/GPU call. A10G has
             # 24 GB; with fp16 model+inputs this stays well under 4 GB even
             # at 1080p input (TrackNet downsamples to 512×288 internally).
             batch_size=32,
             log_callback=tracknet_log,
+            heatmap_callback=shuttle_tracker.heatmap if shuttle_tracker is not None else None,
         )
         tracknet_available = True
 
@@ -2469,6 +2475,7 @@ async def _run_detection_only_loop(
     manual_court_keypoints: Optional[Dict],
     send_log,
     send_status_update,
+    shuttle_tracker=None,
 ) -> List[Dict[str, Any]]:
     """
     Run a stripped-down per-frame YOLO loop for Phase 1: detection model ONLY,
@@ -2566,11 +2573,11 @@ async def _run_detection_only_loop(
     phase_start = time.time()
 
     while True:
-        # Read up to DETECT_BATCH_SIZE frames into a batch. Timestamps must
-        # be captured BEFORE each read (CAP_PROP_POS_MSEC gives the position
-        # of the NEXT frame to be decoded).
+        # Keep the established shot-detector clock separate from the source
+        # PTS for the selected shuttle (OpenCV reports it AFTER each read).
         batch_frames: List[Any] = []
         batch_pts: List[float] = []
+        source_pts: List[float] = []
         for _ in range(DETECT_BATCH_SIZE):
             frame_pts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
             ret, frame = cap.read()
@@ -2578,18 +2585,21 @@ async def _run_detection_only_loop(
                 break
             batch_frames.append(frame)
             batch_pts.append(frame_pts)
+            source_pts.append(cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0)
         if not batch_frames:
             break
 
         # One GPU call for the whole batch. Ultralytics accepts a list of
         # BGR numpy frames and returns a list of Results in input order.
         detection_results_batch = detection_model(
-            batch_frames, verbose=False, half=yolo_half
+            batch_frames, verbose=False, half=yolo_half,
+            conf=.09 if shuttle_tracker is not None else .25,
         )
 
         # Post-process each frame sequentially: static-cluster state and
         # prev_shuttle_pos are stateful across frames, so order matters.
         for batch_idx, det_result in enumerate(detection_results_batch):
+            raw_shuttles = []
             frame_pts = batch_pts[batch_idx]
             frame_count += 1
             processed_count += 1
@@ -2631,10 +2641,16 @@ async def _run_detection_only_loop(
                     class_lower = class_name.lower()
                     if class_lower in ["shuttle", "shuttlecock", "birdie", "ball"] or \
                        any(s in class_lower for s in ["shuttle", "birdie", "ball"]):
-                        badminton_detections["shuttlecocks"].append(det_entry)
-                    elif class_lower in ["racket", "racquet"] or \
-                            "racket" in class_lower or "racquet" in class_lower:
+                        raw_shuttles.append(det_entry)
+                        if conf >= .25:
+                            badminton_detections["shuttlecocks"].append(det_entry)
+                    elif conf >= .25 and ("racket" in class_lower or "racquet" in class_lower):
                         badminton_detections["rackets"].append(det_entry)
+
+            if shuttle_tracker is not None:
+                shuttle_tracker.observe(
+                    frame_count-1, source_pts[batch_idx], batch_frames[batch_idx], raw_shuttles,
+                )
 
             # Pick best shuttle position: TrackNet preferred, YOLO fallback.
             shuttle_position: Optional[Dict[str, Any]] = None
@@ -4450,6 +4466,7 @@ image = (
         "supabase>=2.5.0",
     )
     .add_local_dir(str(_backend_dir / "tracknet"), remote_path="/root/tracknet")
+    .add_local_dir(str(_backend_dir / "shuttle_tracking"), remote_path="/root/shuttle_tracking")
     .add_local_file(str(_backend_dir / "rally_detection.py"), remote_path="/root/rally_detection.py")
     .add_local_file(str(_backend_dir / "shot_detection.py"), remote_path="/root/shot_detection.py")
     .add_local_file(str(_backend_dir / "rally_detection_shot_gap.py"), remote_path="/root/rally_detection_shot_gap.py")
@@ -4768,12 +4785,15 @@ async def _process_video_worker(
         variant_row = await asyncio.to_thread(
             lambda: supabase_client()
             .table("videos")
-            .select("pipeline_variant")
+            .select("pipeline_variant,manual_court_keypoints")
             .eq("id", video_id)
             .single()
             .execute()
         )
         pipeline_variant = (variant_row.data or {}).get("pipeline_variant") or "legacy"
+        # The edge function sends the video ID but does not include the marks.
+        # Keep the old shot detector's inputs independent of replay calibration.
+        selector_marks = manual_court_keypoints or (variant_row.data or {}).get("manual_court_keypoints")
         await send_log(f"Pipeline variant: {pipeline_variant}", "info", "processing")
 
         # ------------------------------------------------------------------
@@ -4820,7 +4840,20 @@ async def _process_video_worker(
         # ------------------------------------------------------------------
         # 3. TrackNet shuttle tracking (full-video pass)
         # ------------------------------------------------------------------
-        tracknet_positions, tracknet_available = await _run_tracknet_pass(video_path, send_log)
+        # Leave the separate GB A/B pipeline unchanged. The optional collector
+        # sees only original heatmaps and detector results, never InpaintNet.
+        shuttle_tracker = None
+        if pipeline_variant == "legacy" and os.environ.get("SHUTTLE_TRACKING", "1") != "0":
+            try:
+                from shuttle_tracking import ShuttleTracker
+                shuttle_tracker = ShuttleTracker(total_frames, width, height, fps)
+            except Exception as exc:
+                await send_log(f"Shuttle selector unavailable: {exc}", "warning", "model")
+        tracknet_positions, tracknet_available = await _run_tracknet_pass(
+            video_path, send_log, shuttle_tracker=shuttle_tracker,
+        )
+        if not tracknet_available:
+            shuttle_tracker = None
         # Keep direct detections apart from optional gap filling and fusion.
         # This temporary field travels only from Phase 1 to the RAWI encoder.
         replay_shuttles = {
@@ -4878,7 +4911,22 @@ async def _process_video_worker(
             manual_court_keypoints=manual_court_keypoints,
             send_log=send_log,
             send_status_update=send_status_update,
+            shuttle_tracker=shuttle_tracker,
         )
+        selected = None
+        if shuttle_tracker is not None:
+            selected = await asyncio.to_thread(shuttle_tracker.finish, selector_marks)
+            if selected is None:
+                await send_log(
+                    f"Using original shuttle track: {shuttle_tracker.error}", "warning", "model",
+                )
+            else:
+                await send_log(
+                    f"Selected measured shuttle positions in "
+                    f"{sum(p['visible'] for p in selected.values())}/{len(selected)} frames",
+                    "info", "model",
+                )
+            del shuttle_tracker
         loop_time = time.time() - phase_start
         mem_mb = get_memory_mb()
         await send_log(
@@ -5022,6 +5070,17 @@ async def _process_video_worker(
                 "filename": Path(video_path).name,
             },
         }
+
+        if selected is not None:
+            from shuttle_tracking import VERSION
+            # The public track stays identical across phases. Only the clip
+            # splitter needs the original visible subset during Phase 2.
+            phase1_results["shuttle_tracking"] = VERSION
+            phase1_results["clip_shuttles"] = {
+                str(i): point for i, point in shuttle_positions.items() if point["visible"]
+            }
+            phase1_results["shuttle_positions"] = selected
+            del selected
 
         await send_log("Serializing Phase 1 results to JSON...", "info", "processing")
         serialize_start = time.time()
@@ -5458,11 +5517,12 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
 
         await send_status_update("processing_phase2", 0, 0, total_frames)
 
-        # 6. Full per-frame YOLO loop. We pass shuttle_positions in as
-        #    tracknet_positions — they share the same schema and Phase 1's
-        #    filtered positions are the highest-quality shuttle signal
-        #    available without re-running TrackNet.
-        tracknet_available = bool(shuttle_positions)
+        # 6. Keep the detector signal separate from the measured replay.
+        #    The web app computes shot gaps from this exact skeleton stream.
+        clip_track = shuttle_positions
+        if phase1_results.get("shuttle_tracking") and "clip_shuttles" in phase1_results:
+            clip_track = {int(i): p for i, p in phase1_results["clip_shuttles"].items()}
+        tracknet_available = bool(clip_track)
         skeleton_frames, tracking_state = await _run_full_yolo_loop(
             video_path=video_path,
             total_frames=total_frames,
@@ -5471,7 +5531,7 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
             height=height,
             video_id=video_id,
             manual_court_keypoints=manual_court_keypoints,
-            tracknet_positions=shuttle_positions,
+            tracknet_positions=clip_track,
             tracknet_available=tracknet_available,
             send_log=send_log,
             send_status_update=send_status_update,
@@ -5518,6 +5578,12 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
             "analytics": analytics_dict,
             **analytics_dict,  # players, processed_frames, video_width/height, shuttle, court_detection, player_zone_analytics
         }
+
+        if phase1_results.get("shuttle_tracking"):
+            merged_results["shuttle_tracking"] = phase1_results["shuttle_tracking"]
+            if "clip_shuttles" in phase1_results:
+                # Retain the original input for an analytics retry.
+                merged_results["clip_shuttles"] = phase1_results["clip_shuttles"]
 
         # 9. Upload merged JSON back to the same storage path.
         await send_log("Serializing merged results to JSON...", "info", "processing")
@@ -5657,6 +5723,20 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
         # raise NameError inside `finally` and mask the original exception.
         pose_frames = None
         pose_blob = None
+        # A failed or older handoff must not disable player analytics or
+        # mutate the shot signal. Retain version metadata for a Phase 2 retry.
+        replay_shuttles = phase1_results.get("replay_shuttles")
+        replay_boxes = tracking_state.get("replay_boxes", {})
+        model_version = f"cloud:{POSE_MODEL_NAME}:{WORKER_REVISION}"
+        if phase1_results.get("shuttle_tracking"):
+            try:
+                from shuttle_tracking import VERSION, restore_track, replay_sources
+                selected_track = restore_track(phase1_results, skeleton_frames, width, height)
+                if selected_track is not None:
+                    replay_shuttles, replay_boxes = replay_sources(selected_track, replay_boxes, width, height)
+                    model_version += f":{VERSION}"
+            except Exception as exc:
+                await send_log(f"Using original replay observations: {exc}", "warning", "model")
         try:
             pose_header, pose_frames, pose_camera = raw_inference_from_skeleton_frames(
                 skeleton_frames,
@@ -5664,10 +5744,10 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
                 total_frames=total_frames,
                 video_width=width,
                 video_height=height,
-                model_version=f"cloud:{POSE_MODEL_NAME}:{WORKER_REVISION}",
+                model_version=model_version,
                 camera=tracking_state.get("camera_motion"),
-                replay_shuttles=phase1_results.get("replay_shuttles"),
-                replay_boxes=tracking_state.get("replay_boxes"),
+                replay_shuttles=replay_shuttles,
+                replay_boxes=replay_boxes,
             )
             pose_blob = encode_raw_inference(pose_header, pose_frames, camera=pose_camera)
             poses_frame_count = len(pose_frames)

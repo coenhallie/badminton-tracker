@@ -60,7 +60,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
 CORPUS_ROOT = Path.home() / "shuttl-corpus"
-WEIGHTS = Path("/Users/coenhallie/Desktop/projects/badminton-rally-mobile/tools/models/weights")
+WEIGHTS = Path("/Users/coenhallie/projects/badminton-rally-mobile/tools/models/weights")
 
 
 def _parse_args() -> argparse.Namespace:

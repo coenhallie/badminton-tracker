@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test:replay": "tsx --tsconfig tsconfig.app.json --test tests/replay.test.ts",
     "build": "vite build",
     "preview": "vite preview",
     "build-only": "vite build",
@@ -20,17 +21,20 @@
     "chart.js": "^4.5.1",
     "chartjs-plugin-annotation": "^3.1.0",
     "tailwindcss": "^4.2.1",
+    "three": "^0.180.0",
     "vue": "^3.5.26",
     "vue-chartjs": "^5.3.3"
   },
   "devDependencies": {
     "@tsconfig/node24": "^24.0.4",
     "@types/node": "^24.10.9",
+    "@types/three": "^0.180.0",
     "@vitejs/plugin-vue": "^6.0.3",
     "@vue/tsconfig": "^0.8.1",
     "commit-and-tag-version": "^13.1.2",
     "npm-run-all2": "^8.0.4",
     "prettier": "3.8.1",
+    "tsx": "^4.23.16",
     "typescript": "~5.9.3",
     "vite": "beta",
     "vite-plugin-vue-devtools": "^8.0.5",

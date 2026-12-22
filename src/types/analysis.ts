@@ -262,6 +262,9 @@ export interface BackendRally {
 
 export interface AnalysisResult {
   video_id: string
+  video_width?: number
+  video_height?: number
+  shuttle_positions?: Phase1Results['shuttle_positions']
   duration: number // seconds
   fps: number
   total_frames: number

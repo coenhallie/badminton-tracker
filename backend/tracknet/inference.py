@@ -111,6 +111,7 @@ class TrackNetInference:
         max_bg_samples: int = 300,
         progress_callback=None,
         log_callback=None,
+        heatmap_callback=None,
     ) -> Dict[int, Dict]:
         """
         Run full TrackNetV3 pipeline on a video.
@@ -125,6 +126,8 @@ class TrackNetInference:
             max_bg_samples: Max frames to sample for median background.
             progress_callback: Optional callable(progress_pct) for batch progress.
             log_callback: Optional callable(message) for step-level logging.
+            heatmap_callback: Optional (zero-based index, unfilled heatmap) consumer.
+                The consumer must not retain or mutate the batch.
 
         Returns:
             Dict mapping frame_number → {"x": float, "y": float, "visible": bool}
@@ -163,7 +166,10 @@ class TrackNetInference:
         total_sequences = math.ceil(total_frames / self.seq_len)
         total_batches = math.ceil(total_sequences / batch_size)
         log(f"[TrackNet] Step 2/3: Streaming GPU inference ({total_frames} frames, {total_batches} batches)...")
-        raw_coords = self._run_tracknet_streaming(video_path, bg_frame, total_frames, batch_size, progress_callback, log_callback=log)
+        raw_coords = self._run_tracknet_streaming(
+            video_path, bg_frame, total_frames, batch_size, progress_callback,
+            log_callback=log, heatmap_callback=heatmap_callback,
+        )
 
         del bg_frame
 
@@ -230,6 +236,7 @@ class TrackNetInference:
         batch_size: int,
         progress_callback=None,
         log_callback=None,
+        heatmap_callback=None,
     ) -> Dict[int, Dict]:
         """
         Stream frames from video and run TrackNet inference without loading
@@ -310,6 +317,8 @@ class TrackNetInference:
                     hm = heatmaps_np[seq_idx, hm_idx]
                     coord = self._heatmap_to_coord(hm)
                     all_coords[fidx] = coord
+                    if heatmap_callback is not None:
+                        heatmap_callback(fidx, hm)
 
             batch_count += 1
             frames_processed = min(frame_idx, total_frames)
