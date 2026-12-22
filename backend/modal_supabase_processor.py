@@ -1574,9 +1574,10 @@ class TrackerMetricsAccumulator:
 # =============================================================================
 # ROBUST PLAYER IDENTITY TRACKER
 # =============================================================================
-# Prevents skeleton ID swapping by maintaining stable player-to-skeleton mapping
-# using velocity prediction, court-side priors, appearance heuristics, and
-# swap detection/correction.
+# Keeps each player's skeletons with that player for the whole video. Once the
+# sides are known, a skeleton can only go to the player on its side of the net, so
+# the two cannot trade places. Position, velocity, size, track ID and the previous
+# assignment choose between the skeletons on one side.
 
 class PlayerIdentityTracker:
     """
