@@ -140,6 +140,14 @@ class WindowTests(unittest.TestCase):
         for i in range(32):
             self.assertAlmostEqual(.9, heatmaps[i].max(), places=5, msg=str(i))
 
+    def test_returned_positions_stay_those_of_separate_windows(self):
+        # Clip cutting was calibrated on one window per frame. A shuttle that
+        # only an extra window sees reaches the tracker, not the clip cutter.
+        levels = [20 + i for i in range(43)]
+        _, points, heatmaps, _ = self.track(levels, lambda window, slot: 0. if window % 4 == 0 else .9)
+        self.assertEqual([False] * 40 + [True] * 3, [points[i]['visible'] for i in range(43)])
+        self.assertTrue(all(heatmaps[i].max() > .8 for i in range(2, 43)))
+
     def test_a_clip_shorter_than_one_window(self):
         windows, points, heatmaps, _ = self.track([20, 30, 40, 50, 60])
         self.assertEqual(1, len(windows))

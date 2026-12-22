@@ -256,6 +256,10 @@ class TrackNetInference:
         a shuttle that only one window makes out, against a lamp or a banner, and
         lost more of them on phone footage than separate windows did.
 
+        Only `heatmap_callback` gets that. The returned positions, which cut the
+        rally clips, stay those of separate windows: more detections between
+        rallies made the shot-gap detector merge and miss some.
+
         Holds one batch of windows at a time, so memory does not grow with the
         length of the video. A repeated frame takes its predecessor's position.
         """
@@ -288,6 +292,8 @@ class TrackNetInference:
             background = background.half()
         frames: Dict[int, torch.Tensor] = {}
         best: Dict[int, torch.Tensor] = {}
+        separate: Dict[int, torch.Tensor] = {}
+        tail = count - count % seq  # frames only the last window completes
         coords: Dict[int, Dict] = {}
         loaded = emitted = 0
         total_batches = math.ceil(len(starts) / batch_size)
@@ -312,16 +318,19 @@ class TrackNetInference:
                     known = best.get(start + j)
                     heat = heatmaps[k, j]
                     best[start + j] = heat if known is None else torch.maximum(known, heat)
+                    if start % seq == 0 or start + j >= tail:
+                        separate[start + j] = heat
 
             # Later windows start at the next batch: everything before that is final.
             done = starts[(batch + 1) * batch_size] if batch + 1 < total_batches else count
             if done > emitted:
                 ready = torch.stack([best[i] for i in range(emitted, done)]).cpu().numpy()
-                for i, heat in zip(range(emitted, done), ready):
-                    coords[int(real[i])] = self._heatmap_to_coord(heat)
+                alone = torch.stack([separate[i] for i in range(emitted, done)]).cpu().numpy()
+                for i, heat, single in zip(range(emitted, done), ready, alone):
+                    coords[int(real[i])] = self._heatmap_to_coord(single)
                     if heatmap_callback is not None:
                         heatmap_callback(int(real[i]), heat)
-                    del best[i], frames[i]
+                    del best[i], separate[i], frames[i]
                 emitted = done
 
             pct = (batch + 1) / total_batches * 100
