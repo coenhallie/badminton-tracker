@@ -24,8 +24,7 @@ from .repeats import Repeats, frame_change, small_grey
 WIDTH = 512
 HEIGHT = 288
 SIGMA = 2.5
-# Every frame is seen by up to four windows. The network is weakest at the ends
-# of a window, where it has motion on one side only.
+# Every frame is seen by up to four windows, each with different motion around it.
 WINDOW_STRIDE = 2
 
 
@@ -251,7 +250,11 @@ class TrackNetInference:
         repeats: Optional[Repeats] = None,
     ) -> Dict[int, Dict]:
         """
-        Average overlapping windows over the distinct frames of the video.
+        Run overlapping windows over the distinct frames of the video.
+
+        A frame keeps the strongest response any window gave. An average dilutes
+        a shuttle that only one window makes out, against a lamp or a banner, and
+        lost more of them on phone footage than separate windows did.
 
         Holds one batch of windows at a time, so memory does not grow with the
         length of the video. A repeated frame takes its predecessor's position.
@@ -260,8 +263,6 @@ class TrackNetInference:
         repeated = repeats.mask if repeats is not None else np.zeros(total_frames, bool)
         real = np.flatnonzero(~repeated)
         count = len(real)
-        # A frame in the middle of a window is seen moving both in and out.
-        weights = [float(min(j + 1, seq - j)) for j in range(seq)]
         starts = list(range(0, max(count - seq, 0) + 1, WINDOW_STRIDE))
         if starts[-1] + seq < count:
             starts.append(count - seq)
@@ -286,7 +287,7 @@ class TrackNetInference:
         if self.use_half:
             background = background.half()
         frames: Dict[int, torch.Tensor] = {}
-        sums: Dict[int, Tuple[torch.Tensor, float]] = {}
+        best: Dict[int, torch.Tensor] = {}
         coords: Dict[int, Dict] = {}
         loaded = emitted = 0
         total_batches = math.ceil(len(starts) / batch_size)
@@ -308,18 +309,19 @@ class TrackNetInference:
                 heatmaps = self.tracknet(torch.stack(inputs)).float()
             for k, start in enumerate(windows):
                 for j in range(min(seq, count - start)):
-                    total, weight = sums.get(start + j, (0., 0.))
-                    sums[start + j] = total + heatmaps[k, j] * weights[j], weight + weights[j]
+                    known = best.get(start + j)
+                    heat = heatmaps[k, j]
+                    best[start + j] = heat if known is None else torch.maximum(known, heat)
 
             # Later windows start at the next batch: everything before that is final.
             done = starts[(batch + 1) * batch_size] if batch + 1 < total_batches else count
             if done > emitted:
-                ready = torch.stack([sums[i][0] / sums[i][1] for i in range(emitted, done)]).cpu().numpy()
+                ready = torch.stack([best[i] for i in range(emitted, done)]).cpu().numpy()
                 for i, heat in zip(range(emitted, done), ready):
                     coords[int(real[i])] = self._heatmap_to_coord(heat)
                     if heatmap_callback is not None:
                         heatmap_callback(int(real[i]), heat)
-                    del sums[i], frames[i]
+                    del best[i], frames[i]
                 emitted = done
 
             pct = (batch + 1) / total_batches * 100

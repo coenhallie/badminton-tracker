@@ -82,8 +82,9 @@ class RepeatTests(unittest.TestCase):
 
 class FakeNet:
     """Heatmap value encodes the frame's own brightness, so any index slip shows."""
-    def __init__(self):
+    def __init__(self, seen=lambda window, slot: .9):
         self.windows = []
+        self.seen = seen
 
     def __call__(self, batch):
         frames = batch[:, 3:].reshape(len(batch), 8, 3, 288, 512)
@@ -93,14 +94,14 @@ class FakeNet:
         for i in range(len(batch)):
             for j in range(8):
                 x = int(round(float(level[i, j]) * 255)) * 2
-                heat[i, j, 100:102, x:x+2] = .9
+                heat[i, j, 100:102, x:x+2] = self.seen(len(self.windows) - len(batch) + i, j)
         return heat
 
 
 class WindowTests(unittest.TestCase):
-    def track(self, levels):
+    def track(self, levels, *seen):
         net = TrackNetInference(device='cpu')
-        net.tracknet = FakeNet()
+        net.tracknet = FakeNet(*seen)
         heatmaps, found = {}, []
         with tempfile.TemporaryDirectory() as folder:
             path = str(Path(folder) / 'v.avi')
@@ -132,6 +133,12 @@ class WindowTests(unittest.TestCase):
         self.assertEqual([*range(0, 33, 2), 33], starts)
         self.assertEqual(list(range(41)), list(heatmaps))
         self.assertEqual(41, len(points))
+
+    def test_a_shuttle_seen_clearly_in_one_window_is_not_diluted_by_the_others(self):
+        # Only every fourth window sees anything, as when a shuttle passes a lamp.
+        _, _, heatmaps, _ = self.track([20 + i for i in range(40)], lambda window, slot: .9 if window % 4 == 0 else 0.)
+        for i in range(32):
+            self.assertAlmostEqual(.9, heatmaps[i].max(), places=5, msg=str(i))
 
     def test_a_clip_shorter_than_one_window(self):
         windows, points, heatmaps, _ = self.track([20, 30, 40, 50, 60])
