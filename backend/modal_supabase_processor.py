@@ -1672,10 +1672,11 @@ class PlayerIdentityTracker:
 
         # Diagnostics. Two distinct things, deliberately NOT merged:
         #
-        #   frames_unsplittable — 2+ skeletons were available but could not be
-        #     split one-per-side, so a player was left unassigned. This is the
-        #     failure mode the hard side constraint newly introduces, and the
-        #     measurement that sizes NET_BAND_PX. Should be near zero.
+        #   frames_unsplittable - 2+ skeletons were available but could not be
+        #     split one-per-side, so a player was left unassigned: a second
+        #     person on one side while the other player was not detected, a net
+        #     marked in the wrong place, or a player further across the line
+        #     than NET_BAND_PX. Should be near zero.
         #   frames_single_skeleton — only one skeleton existed at all, so the
         #     second player was never assignable. Upstream pose coverage, not an
         #     identity problem, and common on real footage (pose routinely drops
@@ -1899,7 +1900,8 @@ class PlayerIdentityTracker:
         have passed. The midline goes midway between their mean heights in the
         picture, and the sides are read off that same midline, so they always
         differ - even when both players spent the whole window on one half of
-        the picture.
+        the picture. Both have a height by then: match_skeletons places nobody
+        until two people are seen together, and then places both.
         """
         for pid, y in placed_y.items():
             self.calibration_heights[pid].append(y)
@@ -1935,7 +1937,8 @@ class PlayerIdentityTracker:
         # placed until two have been seen together. With one, their side is
         # their identity, and waiting would leave a recording whose far player
         # is never detected without any player (IMG_4795, 2026-09-28).
-        if not self.calibration_complete and not self.positions[0] and len(active_skeletons) < 2:
+        both_seen = self.positions[0] and self.positions[1]
+        if not self.calibration_complete and not both_seen and len(active_skeletons) < 2:
             return []
 
         # --- HARD SIDE CONSTRAINT ---
@@ -2749,10 +2752,10 @@ def stabilised_skeleton(skeleton: Dict, frame_to_marking) -> Dict:
     everything Phase 2 decides (the court area filter, the sitting filter,
     cumulative movement, candidate ranking, the identity tracker, speed) runs
     on shadows, against the court geometry exactly as it was marked, so every
-    pixel threshold and the identity tracker's own net-line calibration mean
-    what they meant on a still camera. What is emitted is `shadow["_orig"]`,
-    the skeleton as detected, in the frame's own pixels: the phone maps
-    those itself, through the camera written into the pose file.
+    pixel threshold and the marked net line the identity tracker splits the
+    players by mean what they meant on a still camera. What is emitted is
+    `shadow["_orig"]`, the skeleton as detected, in the frame's own pixels: the
+    phone maps those itself, through the camera written into the pose file.
 
     A shallow copy with `center`, `bbox`, `kpts` and `area` replaced; the
     confidences and track id are shared. `kpts` is always a new array when
@@ -4107,9 +4110,9 @@ with_reid: False
     if processed_count:
         unsplittable = tracker_stats["frames_unsplittable"]
         single = tracker_stats["frames_single_skeleton"]
-        # The constraint's own failure mode: both players were detected but both
-        # landed on one side, so one was dropped. This is what sizes NET_BAND_PX
-        # — it should be near zero on healthy footage.
+        # Two people were detected, both on one side of the net, so only one was
+        # placed. They need not be the two players: see frames_unsplittable for
+        # the causes. Near zero on healthy footage.
         if unsplittable:
             pct = 100.0 * unsplittable / processed_count
             await send_log(

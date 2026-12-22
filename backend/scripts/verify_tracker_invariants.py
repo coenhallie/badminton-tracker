@@ -13,7 +13,8 @@ switch sides (confirmed 2026-07-25). Court side is therefore ground truth for
 identity across a whole clip, and the tracker now treats it as a HARD CONSTRAINT:
 a skeleton may only be assigned to the player who owns its side of the net.
 
-What this suite pins down, from docs/2026-07-25-metric-pipeline-audit.md:
+What this suite pins down. Section numbers are those of
+docs/2026-07-25-metric-pipeline-audit.md:
 
   Constraint  a skeleton is never assigned across the net; a player with no
               claimable skeleton is left unassigned rather than guessed at; a
@@ -30,9 +31,9 @@ What this suite pins down, from docs/2026-07-25-metric-pipeline-audit.md:
               the sides are known before the first frame and nothing on court
               changes them; without one they come from the players' relative
               positions, which cannot be equal.
-  §4          a lone player is tracked from the first frame when the net line
+  Lone player a lone player is tracked from the first frame when the net line
               says which side they are on.
-  §5          one skeleton is never handed to both players: a player who drops
+  One each    one skeleton is never handed to both players: a player who drops
               out stays missing, and takes their own side again on return.
 
 All assertions should pass. Run with --document to print observed behaviour
@@ -327,7 +328,8 @@ def test_superseded_mechanisms_are_gone() -> None:
 def test_one_visible_player() -> None:
     print()
     print("=" * 74)
-    print("§4  A lone player is tracked when the net line says which side they are on")
+    print("Lone player  A lone player is tracked when the net line says which side")
+    print("             they are on")
     print("=" * 74)
     # A club recording where the far player is never detected (the far half is
     # small and behind the net; IMG_4795, 2026-09-28): every frame has one
@@ -349,8 +351,6 @@ def test_one_visible_player() -> None:
           len(near_ids) == len(got), f"assigned in {len(near_ids)} of {len(got)} frames")
     check("the lone near-side player is player 1 (bottom)",
           set(near_ids) == {1}, f"ids {sorted(set(near_ids))}")
-    check("calibration completes with the net line alone",
-          t.calibration_complete, f"calibration_complete={t.calibration_complete}")
     check("sides follow the net convention", t.court_sides == {0: "top", 1: "bottom"},
           f"court_sides={t.court_sides}")
 
@@ -360,8 +360,8 @@ def test_one_visible_player() -> None:
           len(far_ids) == len(got) and set(far_ids) == {0},
           f"assigned in {len(far_ids)} of {len(got)} frames, ids {sorted(set(far_ids))}")
 
-    # The second player turning up after the lone-player calibration takes the
-    # other side, and the first keeps theirs.
+    # A second player turning up after 30 frames with one takes the other side,
+    # and the first keeps theirs.
     t, _ = run(skel(860.0, 700.0, "NEAR", 3), frames=30)
     later = t.match_skeletons([skel(870.0, 705.0, "NEAR", 3), skel(900.0, 612.0, "FAR", 4)], 31)
     by_id = {pid: k for pid, k, _ in later}
@@ -372,7 +372,7 @@ def test_one_visible_player() -> None:
 def test_one_skeleton_one_player() -> None:
     print()
     print("=" * 74)
-    print("§5  One skeleton is never handed to both players")
+    print("One each  One skeleton is never handed to both players")
     print("=" * 74)
     # A small far player is seen for a few frames and then lost (a 640x368
     # recording, 2026-12-22). The near player, the only skeleton left, was

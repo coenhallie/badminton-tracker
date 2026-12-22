@@ -84,9 +84,10 @@ SEARCH_PAD_PX = 20.0
 # A search enlarges its region until a standing player at the region's far edge
 # is this tall at the model's input, and never by less than SEARCH_MIN_SCALE.
 # Measured 2026-12-22 on a 640x368 copy of a hall recording (badminton-3min, the
-# far player about 48 px from face to ankles), on 162 frames: enlarged 1.5x the
-# model found him in none, 2x in 6, and in 93 at each of 2.6x, 2.85x (what this
-# height gives there) and 3.0x.
+# far player about 48 px from face to ankles), frames of 162 in which the model
+# found him: 0 enlarged 1.5x; 6 at 2x; 93 at each of 2.6x, 2.85x (what this
+# height gives there) and 3.0x; 114 at 3.2x; 115 at 3.5x. A taller target finds
+# him more often there, but this is one clip, so it stays at 145.
 SEARCH_PLAYER_PX = 145.0
 SEARCH_MIN_SCALE = 1.5
 SEARCH_MAX_IMGSZ = 1920
