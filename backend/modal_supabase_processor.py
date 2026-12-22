@@ -707,10 +707,9 @@ def valid_net_line(
     because a degenerate line fails SILENTLY and catastrophically rather than
     loudly: `_get_court_side` skips interpolation when dx == 0 and compares
     against `court_midline_y`, which for (0,0)/(0,0) endpoints is 0 — so every
-    position in the frame classifies as "bottom". That single condition
-    disables the heaviest term in the assignment cost matrix, swap detection,
-    and single-visible-player re-acquisition all at once, while the startup log
-    still reports "manual net keypoints".
+    position in the frame classifies as "bottom". The side of the net then no
+    longer tells the two players apart, while the startup log still reports
+    "manual net keypoints".
     """
     if nl is None or nr is None:
         return False
