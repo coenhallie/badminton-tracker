@@ -123,6 +123,16 @@ rest of the video.
   with the locked assignment on every frame.
 - Calibration also no longer completes with observations for only one player.
 
+**Superseded 2026-12-22.** With a net line there is no calibration any more: the
+marks say who is on which side, so the hard side constraint holds from the first
+frame. The wait, `CALIBRATION_MAX_FRAMES` and the dropped net line are gone. Two
+people on one side of the net are not evidence against the line - under the
+fixed-sides invariant (§3) one of them is not a player - and dropping it gave the
+missing player's identity to that bystander. While calibration waited it also
+returned the one visible player for both ids, which kept the zoom pass from
+searching for the other. The midline refinement remains
+for videos without a usable net line.
+
 *(One hypothesis I tested and refuted: calibration does **not** complete when a
 2-player frame is never seen — the `len(skeletons) < 2` early return precedes the
 completion check, so `calibration_complete` correctly stays `False`.)*

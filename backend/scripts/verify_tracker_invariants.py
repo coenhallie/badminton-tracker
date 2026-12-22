@@ -26,10 +26,14 @@ What this suite pins down, from docs/2026-07-25-metric-pipeline-audit.md:
               produce this today (CourtSetup.vue requires all 12 keypoints), so
               this guards future writers — the KMP app, direct DB edits, a
               relaxed CourtSetup.
-  §2          calibration must never lock both players to the same side. Sides
-              are now derived after the midline is refined, and an
-              unrepresentative window extends calibration instead of locking an
-              impossible state. This one was live.
+  §2          the two players must never hold the same side. With a net line
+              the sides are known before the first frame and nothing on court
+              changes them; without one they come from the players' relative
+              positions, which cannot be equal.
+  §4          a lone player is tracked from the first frame when the net line
+              says which side they are on.
+  §5          one skeleton is never handed to both players: a player who drops
+              out stays missing, and takes their own side again on return.
 
 All assertions should pass. Run with --document to print observed behaviour
 without asserting.
@@ -74,12 +78,12 @@ def skel(x: float, y: float, name: str, track_id: int = -1) -> dict:
 
 
 def calibrate(t: PlayerIdentityTracker, skeletons: list[dict], limit: int = 100) -> int:
-    """Drive calibration exactly as match_skeletons does: only while incomplete."""
+    """Feed the same frame through the loop's own entry until the opening frames
+    have passed and the sides are known."""
     frame = 0
-    while not t.calibration_complete and frame < limit:
+    while frame < limit and not (t.calibration_complete and frame >= t.CALIBRATION_FRAMES):
         frame += 1
-        t.frames_processed = frame
-        t._run_calibration(skeletons)
+        t.match_skeletons(skeletons, frame)
     return frame
 
 
@@ -143,41 +147,30 @@ def test_same_side_calibration() -> None:
         len(t.match_skeletons([skel(700.0, 800.0, "X", 9)], 200)) == 1,
     )
 
-    # With a REAL net line, both players genuinely on one half is not a
-    # geometry error — it's an unrepresentative window (warm-up, walk-on).
-    # Calibration must wait rather than lock an impossible state, then fall
-    # back to a relative split if the situation never resolves.
+    # With a REAL net line, two people on one half are not evidence against the
+    # line: players never share a side, so one of them is not a player (a coach,
+    # a line judge, somebody walking on) and the other player is not detected.
+    # However long that lasts, only the side's owner is placed.
     t2 = PlayerIdentityTracker(
         video_height=1080.0, fps=30.0, video_width=1920.0,
         net_left=(150.0, 520.0), net_right=(1770.0, 520.0),
     )
-    both_below_net = [skel(700.0, 800.0, "A", 1), skel(1100.0, 860.0, "B", 2)]
-    for frame in range(1, t2.CALIBRATION_FRAMES + 5):
-        t2.frames_processed = frame
-        if not t2.calibration_complete:
-            t2._run_calibration(both_below_net)
+    net_line = t2.net_line
+    player, coach = skel(700.0, 860.0, "PLAYER", 1), skel(1100.0, 700.0, "COACH", 2)
+    placed = [[pid for pid, _, _ in t2.match_skeletons([player, coach], f)] for f in range(1, 601)]
     check(
-        "calibration WAITS while both players are on one side of a real net",
-        not t2.calibration_complete,
-        f"completed early at frame {t2.frames_processed}",
+        "two people below a real net: only the near player is placed, from the first frame on",
+        all(pids == [1] for pids in placed),
+        f"frame 1 {placed[0]}, frame 600 {placed[-1]}, "
+        f"{sum(pids != [1] for pids in placed)} of {len(placed)} frames differ",
     )
-
-    frames = calibrate(t2, both_below_net, limit=t2.CALIBRATION_MAX_FRAMES + 10)
-    print(f"  after waiting: completed at frame {frames}, "
-          f"court_sides={t2.court_sides}, net_line={t2.net_line}")
+    check("the marked net line is kept", t2.net_line == net_line, f"net_line now {t2.net_line}")
+    far = {name: pid for pid, name, _ in t2.match_skeletons(
+        [player, skel(900.0, 400.0, "FAR", 3)], 601)}
     check(
-        "calibration eventually completes rather than hanging forever",
-        t2.calibration_complete,
-    )
-    check(
-        "the fallback split still yields opposite sides",
-        t2.court_sides[0] != t2.court_sides[1],
-        f"both -> {t2.court_sides[0]!r}",
-    )
-    check(
-        "the contradicted net line is dropped so live classification agrees",
-        t2.net_line is None,
-        f"net_line still {t2.net_line}",
+        "the far player is player 0 as soon as they are detected",
+        far == {"FAR": 0, "PLAYER": 1},
+        f"got {far}",
     )
 
 
@@ -357,7 +350,7 @@ def test_one_visible_player() -> None:
     check("the lone near-side player is player 1 (bottom)",
           set(near_ids) == {1}, f"ids {sorted(set(near_ids))}")
     check("calibration completes with the net line alone",
-          t.calibration_complete, f"calibrated={t.calibrated}")
+          t.calibration_complete, f"calibration_complete={t.calibration_complete}")
     check("sides follow the net convention", t.court_sides == {0: "top", 1: "bottom"},
           f"court_sides={t.court_sides}")
 
@@ -376,6 +369,56 @@ def test_one_visible_player() -> None:
           by_id.get(1) == "NEAR" and by_id.get(0) == "FAR", f"assignments {by_id}")
 
 
+def test_one_skeleton_one_player() -> None:
+    print()
+    print("=" * 74)
+    print("§5  One skeleton is never handed to both players")
+    print("=" * 74)
+    # A small far player is seen for a few frames and then lost (a 640x368
+    # recording, 2026-12-22). The near player, the only skeleton left, was
+    # returned for both ids on every later frame, so the zoom pass took the far
+    # slot for filled and never searched the far half again.
+    W, H = 1920.0, 1080.0
+    near, far = skel(860.0, 900.0, "NEAR", 3), skel(900.0, 610.0, "FAR", 4)
+    net = {"net_left": (540.0, 742.0), "net_right": (1382.0, 742.0)}
+    for label, marks in (("net line", net), ("no net line", {})):
+        t = PlayerIdentityTracker(video_height=H, fps=30.0, video_width=W, **marks)
+        both = [{pid: k for pid, k, _ in t.match_skeletons([near, far], f)} for f in range(1, 5)]
+        check(f"{label}: both players are placed while both are seen",
+              all(m == {0: "FAR", 1: "NEAR"} for m in both), f"{both}")
+        lone = [{pid: k for pid, k, _ in t.match_skeletons([near], f)} for f in range(5, 61)]
+        check(f"{label}: with the far player lost, the near one is player 1 and nobody is player 0",
+              all(m == {1: "NEAR"} for m in lone),
+              f"{sum(m != {1: 'NEAR'} for m in lone)} of {len(lone)} frames, e.g. {lone[0]}")
+        check(f"{label}: the sides are settled although one person is visible",
+              t.calibration_complete, f"calibration_complete={t.calibration_complete}")
+        back = {pid: k for pid, k, _ in t.match_skeletons([near, far], 61)}
+        check(f"{label}: the far player is player 0 again on return",
+              back == {0: "FAR", 1: "NEAR"}, f"{back}")
+
+    # Two people are seen, and one of them is the nearest to both players' last
+    # positions.
+    t = PlayerIdentityTracker(video_height=H, fps=30.0, video_width=W)
+    t.match_skeletons([skel(700.0, 300.0, "A", 1), skel(1100.0, 800.0, "B", 2)], 1)
+    got = [k for _, k, _ in t.match_skeletons([skel(1100.0, 800.0, "B", 2), skel(1050.0, 950.0, "C", 3)], 2)]
+    check("no net line: two skeletons near one player's last position go to different players",
+          len(got) == len(set(got)), f"got {got}")
+
+    # Which side a lone person is on cannot be known without a net line.
+    t = PlayerIdentityTracker(video_height=H, fps=30.0, video_width=W)
+    got = [t.match_skeletons([near], f) for f in range(1, 31)]
+    check("no net line: a lone person is nobody until two have been seen together",
+          not any(got), f"placed in {sum(bool(m) for m in got)} of {len(got)} frames")
+
+    # The band leaves a skeleton at the net claimable by both; it still goes to
+    # one of them, the owner of the side it stands on.
+    for y, owner in ((742.0 - 5.0, 0), (742.0 + 5.0, 1)):
+        t = PlayerIdentityTracker(video_height=H, fps=30.0, video_width=W, **net)
+        got = [[pid for pid, _, _ in t.match_skeletons([skel(900.0, y, "NET", 5)], f)] for f in range(1, 4)]
+        check(f"a lone player in the net band is player {owner} alone, from the first frame",
+              got == [[owner]] * 3, f"{got}")
+
+
 def main() -> None:
     global DOCUMENT_ONLY
     ap = argparse.ArgumentParser()
@@ -391,6 +434,7 @@ def main() -> None:
     test_net_band_hysteresis()
     test_superseded_mechanisms_are_gone()
     test_one_visible_player()
+    test_one_skeleton_one_player()
 
     print()
     print("=" * 74)

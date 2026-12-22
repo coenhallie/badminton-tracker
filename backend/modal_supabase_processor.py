@@ -1587,15 +1587,20 @@ class PlayerIdentityTracker:
     duration. Court side is therefore ground truth for identity, not a hint.
 
     Design principles:
-    1. CALIBRATION PHASE: First frame locks initial assignment by Y-sort,
-       subsequent calibration frames use track-ID continuity (no re-sorting).
-       Completion guarantees the two players hold DIFFERENT sides.
-    2. HARD SIDE CONSTRAINT: after calibration a skeleton may only be assigned
-       to the player who owns its side of the net. Each player is therefore
-       chosen from its own disjoint candidate set, so the two assignments cannot
-       trade places — a swap is not something to detect and repair, it is
-       structurally impossible. A narrow NET_BAND_PX hysteresis band around the
-       net keeps tight net play from dropping frames.
+    1. KNOWN SIDES: the marked net line says who is on which side, so there is
+       nothing to learn from the players and nothing they do changes it. Only
+       without a net line is there a calibration phase: over the first
+       CALIBRATION_FRAMES frames both players may claim anyone, and their mean
+       heights in the picture then place the midline between them, which puts
+       them on DIFFERENT sides.
+    2. HARD SIDE CONSTRAINT: once the sides are known a skeleton may only be
+       assigned to the player who owns its side of the net. Each player is
+       therefore chosen from its own disjoint candidate set, so the two
+       assignments cannot trade places - a swap is not something to detect and
+       repair, it is structurally impossible. A narrow NET_BAND_PX hysteresis
+       band around the net keeps tight net play from dropping frames.
+       In every phase the two players get two different skeletons or one of
+       them gets none.
     3. VELOCITY PREDICTION: Predict expected position using an exponential
        moving average.
     4. COMPOSITE COST MATCHING: distance, velocity, area, track-ID and
@@ -1643,20 +1648,13 @@ class PlayerIdentityTracker:
         self.positions: Dict[int, List[Dict]] = {0: [], 1: []}  # history of {x, y, frame}
         self.velocities: Dict[int, Tuple[float, float]] = {0: (0.0, 0.0), 1: (0.0, 0.0)}
         self.avg_areas: Dict[int, float] = {0: 0.0, 1: 0.0}  # running avg bbox area
-        self.calibrated: Dict[int, bool] = {0: False, 1: False}
         self.last_track_ids: Dict[int, int] = {}  # player_id -> last YOLO track_id
-        self.court_sides: Dict[int, str] = {0: "top", 1: "bottom"}  # locked court side
+        self.court_sides: Dict[int, str] = {0: "top", 1: "bottom"}
 
-        # Calibration parameters
+        # Calibration, needed only without a net line (see _calibrate_sides).
         self.CALIBRATION_FRAMES = 15  # Frames to establish baseline
-        # Upper bound on extending calibration while both players still resolve
-        # to the same court side (see _run_calibration). 300 frames = 10s at
-        # 30fps — long enough to outlast a warm-up or a walk-on, short enough
-        # that the fallback still leaves most of the video calibrated.
-        self.CALIBRATION_MAX_FRAMES = 300
-        self.calibration_observations: Dict[int, List[Tuple[float, float]]] = {0: [], 1: []}
-        self.calibration_complete = False
-        self.calibration_initial_locked = False  # True after first 2-player frame locks assignment
+        self.calibration_heights: Dict[int, List[float]] = {0: [], 1: []}
+        self.calibration_complete = self.net_line is not None
         self.frames_processed = 0
 
         # Tracking parameters
@@ -1784,10 +1782,13 @@ class PlayerIdentityTracker:
         """Indices of skeletons this player is allowed to be assigned to.
 
         The hard constraint: a skeleton belongs to the player who owns its side
-        of the net. Because the two players hold different sides (guaranteed by
-        _run_calibration), the two candidate lists are disjoint except inside
-        the net band — which is what makes swaps structurally impossible.
+        of the net. Because the two players hold different sides, the two
+        candidate lists are disjoint except inside the net band - which is what
+        makes swaps structurally impossible. Until the sides are known (no net
+        line, first frames) either player may claim anyone.
         """
+        if not self.calibration_complete:
+            return list(range(len(skeletons)))
         expected = self.court_sides[player_id]
         out: List[int] = []
         for idx, skel in enumerate(skeletons):
@@ -1835,7 +1836,7 @@ class PlayerIdentityTracker:
             cost += self.W_VELOCITY * min(pred_dist / self.MAX_MATCH_DISTANCE, 2.0)
 
         # --- Component 3: Court-side consistency ---
-        if self.calibrated[player_id]:
+        if self.calibration_complete:
             expected_side = self.court_sides[player_id]
             actual_side = self._get_court_side(sy, sx)
             if actual_side != expected_side:
@@ -1891,146 +1892,23 @@ class PlayerIdentityTracker:
             return best_idx
         return None
     
-    def _run_calibration(self, skeletons: List[Dict]) -> None:
+    def _calibrate_sides(self, placed_y: Dict[int, float]) -> None:
+        """Without a net line, learn the sides from where the players stand.
+
+        Called with the players placed on each frame until CALIBRATION_FRAMES
+        have passed. The midline goes midway between their mean heights in the
+        picture, and the sides are read off that same midline, so they always
+        differ - even when both players spent the whole window on one half of
+        the picture.
         """
-        During calibration phase, collect position observations and establish
-        court-side assignments based on consistent Y-position patterns.
-
-        IMPORTANT: The very first frame with >=2 skeletons uses Y-sort to lock
-        the initial player_id -> track_id mapping. All subsequent calibration
-        frames use track-ID / proximity continuity instead of re-sorting by Y,
-        which prevents frame-to-frame flicker when players are at similar heights.
-        """
-        if len(skeletons) < 2:
-            # One skeleton. Without a net line its side is unknowable, so it
-            # waits for a frame with two. With the net line from the marks,
-            # its side IS its identity (the fixed-sides invariant), and waiting
-            # would be wrong: on a recording whose far player is never
-            # detected, no frame ever holds two, calibration never ended and
-            # the whole video emitted no player (IMG_4795, 2026-09-28).
-            if self.net_line is not None and skeletons:
-                skel = skeletons[0]
-                cx, cy = skel["center"]
-                pid = 0 if self._get_court_side(cy, cx) == "top" else 1
-                self.calibration_observations[pid].append(skel["center"])
-                self._add_position(pid, cx, cy, self.frames_processed)
-                self._update_area(pid, skel.get("area", 0))
-                if skel.get("track_id", -1) >= 0:
-                    self.last_track_ids[pid] = skel["track_id"]
-                self._complete_calibration_from_net_line()
+        for pid, y in placed_y.items():
+            self.calibration_heights[pid].append(y)
+        if self.frames_processed < self.CALIBRATION_FRAMES:
             return
-
-        if not self.calibration_initial_locked:
-            # --- FIRST 2-PLAYER FRAME: sort by Y to establish initial mapping ---
-            sorted_skels = sorted(skeletons[:2], key=lambda s: s["center"][1])
-            for pid, skel in enumerate(sorted_skels):
-                center = skel["center"]
-                self.calibration_observations[pid].append(center)
-                self._add_position(pid, center[0], center[1], self.frames_processed)
-                self._update_area(pid, skel.get("area", 0))
-                if skel.get("track_id", -1) >= 0:
-                    self.last_track_ids[pid] = skel["track_id"]
-            self.calibration_initial_locked = True
-        else:
-            # --- SUBSEQUENT CALIBRATION FRAMES: match by proximity to last known position ---
-            # This avoids re-sorting by Y which causes flicker when players are close
-            for pid in range(2):
-                best_skel = None
-                best_dist = float("inf")
-                last_pos = self.positions[pid][-1] if self.positions[pid] else None
-
-                for skel in skeletons[:4]:  # check up to 4 candidates
-                    cx, cy = skel["center"]
-                    # Prefer matching by YOLO track_id first
-                    if (pid in self.last_track_ids and
-                            skel.get("track_id", -1) >= 0 and
-                            skel["track_id"] == self.last_track_ids[pid]):
-                        best_skel = skel
-                        break
-                    # Fall back to proximity
-                    if last_pos is not None:
-                        d = ((cx - last_pos["x"])**2 + (cy - last_pos["y"])**2)**0.5
-                        if d < best_dist:
-                            best_dist = d
-                            best_skel = skel
-
-                if best_skel is not None:
-                    center = best_skel["center"]
-                    self.calibration_observations[pid].append(center)
-                    self._add_position(pid, center[0], center[1], self.frames_processed)
-                    self._update_area(pid, best_skel.get("area", 0))
-                    if best_skel.get("track_id", -1) >= 0:
-                        self.last_track_ids[pid] = best_skel["track_id"]
-
-        # Check if calibration is complete
-        if self.frames_processed >= self.CALIBRATION_FRAMES:
-            obs = {pid: self.calibration_observations[pid] for pid in (0, 1)}
-            if not (obs[0] and obs[1]):
-                # Without a net line a side can only be locked once both
-                # players have been seen: keep collecting rather than
-                # half-calibrating. With one, the net decides.
-                self._complete_calibration_from_net_line()
-                return
-
-            avg_y = {pid: sum(o[1] for o in obs[pid]) / len(obs[pid]) for pid in (0, 1)}
-            avg_x = {pid: sum(o[0] for o in obs[pid]) / len(obs[pid]) for pid in (0, 1)}
-
-            # Refine the fallback midline BEFORE deriving sides from it.
-            # This ordering is load-bearing: it used to run *after* the
-            # assignment below, so both players were classified against the raw
-            # pixel centre and could land on the same side — and the refinement
-            # then cemented that state for the rest of the video. Placing the
-            # midline midway between the two observed players makes opposite
-            # sides automatic whenever no net line is available.
-            self.court_midline_y = (avg_y[0] + avg_y[1]) / 2.0
-
-            sides = {pid: self._get_court_side(avg_y[pid], avg_x[pid]) for pid in (0, 1)}
-
-            if sides[0] == sides[1]:
-                # Both players resolved to the same side. With a real net line
-                # this means the calibration window is unrepresentative — a
-                # warm-up, players walking on, one player fetching the shuttle —
-                # not a geometry error. Keep collecting and re-evaluate.
-                if self.frames_processed < self.CALIBRATION_MAX_FRAMES:
-                    return
-
-                # Waited long enough: the net line is empirically contradicted
-                # for this clip, so drop it and split by relative position,
-                # which cannot yield equal sides. Keeping the net line here
-                # would lock an assignment that live classification then
-                # disagrees with on every frame.
-                print(
-                    "[TRACKER] Both players stayed on one side of the net line for "
-                    f"{self.frames_processed} frames; ignoring the net line and "
-                    "splitting players by relative position"
-                )
-                self.net_line = None
-                top_pid = 0 if avg_y[0] <= avg_y[1] else 1
-                sides = {top_pid: "top", 1 - top_pid: "bottom"}
-
-            for pid in (0, 1):
-                self.court_sides[pid] = sides[pid]
-                self.calibrated[pid] = True
-
-            self.calibration_complete = True
-
-    def _complete_calibration_from_net_line(self) -> None:
-        """End calibration on the net line's word, once the window has passed.
-
-        Only when a net line exists and only one side has been seen: the net
-        fixes the sides (player 0 above it, player 1 below, this class's
-        convention), so the side-constrained matching can run from here on and
-        a second player arriving later is claimed by the other side. With both
-        sides seen, _run_calibration's own two-player path decides as before.
-        """
-        if self.net_line is None or self.frames_processed < self.CALIBRATION_FRAMES:
-            return
-        seen = [pid for pid in (0, 1) if self.calibration_observations[pid]]
-        if len(seen) != 1:
-            return
-        for pid in (0, 1):
-            self.court_sides[pid] = "top" if pid == 0 else "bottom"
-            self.calibrated[pid] = True
+        mean_y = {pid: sum(ys) / len(ys) for pid, ys in self.calibration_heights.items()}
+        self.court_midline_y = (mean_y[0] + mean_y[1]) / 2.0
+        top = 0 if mean_y[0] <= mean_y[1] else 1
+        self.court_sides = {top: "top", 1 - top: "bottom"}
         self.calibration_complete = True
 
     def match_skeletons(
@@ -2045,51 +1923,22 @@ class PlayerIdentityTracker:
         fewer than 2 entries — a player with no claimable skeleton on its side is
         left unassigned rather than guessed at.
 
-        Post-calibration, court side is a HARD constraint; the composite cost
-        (distance, velocity, area, track-ID, stickiness) only breaks ties within
-        a player's own side.
+        Court side is a HARD constraint; the composite cost (distance, velocity,
+        area, track-ID, stickiness) only breaks ties within a player's own side.
         """
         self.frames_processed = frame_number
 
         if not active_skeletons:
             return []
 
-        # --- CALIBRATION PHASE ---
-        if not self.calibration_complete:
-            self._run_calibration(active_skeletons)
+        # Without a net line a lone person's side cannot be known: nobody is
+        # placed until two have been seen together. With one, their side is
+        # their identity, and waiting would leave a recording whose far player
+        # is never detected without any player (IMG_4795, 2026-09-28).
+        if not self.calibration_complete and not self.positions[0] and len(active_skeletons) < 2:
+            return []
 
-            # During calibration, return assignments from calibration state
-            # (which already used track-ID continuity after the first frame)
-            result = []
-            for pid in range(2):
-                if self.positions[pid]:
-                    last = self.positions[pid][-1]
-                    # Find the skeleton closest to this player's last known position
-                    best_skel = None
-                    best_dist = float("inf")
-                    for skel in active_skeletons:
-                        cx, cy = skel["center"]
-                        d = ((cx - last["x"])**2 + (cy - last["y"])**2)**0.5
-                        if d < best_dist:
-                            best_dist = d
-                            best_skel = skel
-                    if best_skel is not None:
-                        result.append((pid, best_skel["kpts"], best_skel.get("conf")))
-
-            # Update prev state for stickiness in next frame
-            self.prev_skel_centers = [s["center"] for s in active_skeletons[:2]]
-            self.prev_assignment = {}
-            for pid, _, _ in result:
-                for idx, skel in enumerate(active_skeletons[:2]):
-                    if self.positions[pid]:
-                        last = self.positions[pid][-1]
-                        if abs(skel["center"][0] - last["x"]) < 1 and abs(skel["center"][1] - last["y"]) < 1:
-                            self.prev_assignment[idx] = pid
-                            break
-
-            return result
-
-        # --- MAIN MATCHING (post-calibration): HARD SIDE CONSTRAINT ---
+        # --- HARD SIDE CONSTRAINT ---
         # Each player may only be assigned a skeleton on its own side of the net
         # (plus the narrow NET_BAND_PX ambiguity band). The two candidate sets
         # are therefore disjoint outside that band, so no ordering of costs can
@@ -2165,7 +2014,7 @@ class PlayerIdentityTracker:
                         self._update_velocity(pid, center[0], center[1])
                         self._add_position(pid, center[0], center[1], frame_number)
                 else:
-                    # First match after calibration
+                    # First time this player is placed
                     self._add_position(pid, center[0], center[1], frame_number)
 
                 self._update_area(pid, skel.get("area", 0))
@@ -2178,6 +2027,9 @@ class PlayerIdentityTracker:
         # Update previous-frame state for next iteration
         self.prev_skel_centers = [s["center"] for s in active_skeletons[:max(new_prev_assignment.keys()) + 1]] if new_prev_assignment else []
         self.prev_assignment = new_prev_assignment
+
+        if not self.calibration_complete:
+            self._calibrate_sides({pid: active_skeletons[idx]["center"][1] for pid, idx in assignments})
 
         return result
     
@@ -3326,11 +3178,12 @@ with_reid: False
         net_left=tracker_net_left,
         net_right=tracker_net_right,
     )
-    net_src = "manual net keypoints" if tracker_net_left is not None else "video-midline fallback"
-    await send_log(
-        f"Player identity tracker initialized ({net_src}; calibration phase: first 15 frames)",
-        "info", "processing",
+    net_src = (
+        "manual net keypoints; sides known from the first frame"
+        if tracker_net_left is not None else
+        f"video-midline fallback; calibration phase: first {identity_tracker.CALIBRATION_FRAMES} frames"
     )
+    await send_log(f"Player identity tracker initialized ({net_src})", "info", "processing")
 
     # The zoom pass (player_zoom.py; badminton-rally-mobile
     # docs/plans/2026-09-29-two-player-tracking-design.md section 4.1): a
@@ -3993,6 +3846,7 @@ with_reid: False
                 # =========================================================
                 # ROBUST PLAYER-SKELETON MATCHING via PlayerIdentityTracker
                 # =========================================================
+                _sides_known = identity_tracker.calibration_complete
                 matched_players = identity_tracker.match_skeletons(
                     active_skeletons, frame_count
                 )
@@ -4011,7 +3865,7 @@ with_reid: False
                     if _tid is not None and _tid in track_id_to_pid:
                         _bbox["player_id"] = track_id_to_pid[_tid]
 
-                if frame_count == identity_tracker.CALIBRATION_FRAMES + 1:
+                if identity_tracker.calibration_complete and not _sides_known:
                     stats = identity_tracker.get_stats()
                     await send_log(
                         f"Player identity calibration complete: "
@@ -4261,8 +4115,9 @@ with_reid: False
             await send_log(
                 f"{unsplittable} frame(s) ({pct:.1f}%) had two skeletons that could not "
                 f"be split one-per-side of the net (NET_BAND_PX="
-                f"{identity_tracker.NET_BAND_PX:.0f}px). Consistently high means the "
-                "band is too narrow for this camera angle.",
+                f"{identity_tracker.NET_BAND_PX:.0f}px). Consistently high means a second "
+                "person on one side, a net marked in the wrong place, or a band too "
+                "narrow for this camera angle.",
                 "warning" if pct > 5 else "info", "processing"
             )
         # Upstream pose coverage, not identity: only one player was detected at
