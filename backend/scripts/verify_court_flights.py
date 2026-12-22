@@ -18,7 +18,7 @@ class CourtFlightTests(unittest.TestCase):
     def recording(self, moving=False):
         n = 64
         tracker = ShuttleTracker(n, 512, 288, 30.)
-        tracker.times[:] = np.arange(n)/30
+        tracker.source_times[:] = np.arange(n)/30
         tracker.camera[:] = np.eye(3)
         tracker.heatmaps = tracker.frames = n
         if moving:

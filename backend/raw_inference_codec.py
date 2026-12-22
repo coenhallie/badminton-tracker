@@ -15,7 +15,7 @@ There is no decoder here on purpose. A second reader could agree with a buggy
 writer; the check that matters is scripts/verify_raw_inference_codec.py
 --fixture, whose output the Kotlin reader decodes in its own test.
 
-Layout (version 2; this module can no longer write version 1):
+Layout (version 3, the only one this module writes):
   magic        4 bytes  "RAWI"
   version      int32
   fps          float64
@@ -32,10 +32,13 @@ Layout (version 2; this module can no longer write version 1):
   per sample:  timestamp float64, 8 x float64
                (h00 h01 h02 h10 h11 h12 h20 h21; h22 is always 1.0 and is
                not written)
+  hasClock     int8
+  [clock]:     frameCount x float64, when each frame's picture was taken. A
+               frame that shows its predecessor's picture again has exactly its
+               predecessor's value; otherwise the values increase.
 
-A stream with no camera ends with a single 0x00 byte after the frames. The
-Kotlin reader (RawInferenceCodec.kt, Task 6) reads both version 1 and
-version 2 and rejects trailing bytes; this module only ever writes version 2.
+A stream with neither ends with two 0x00 bytes after the frames. The Kotlin
+reader (RawInferenceCodec.kt) reads versions 1 to 3 and rejects trailing bytes.
 
 Coordinates are SOURCE-VIDEO pixels, matching RawInference.kt:12-16. Anything
 in model input space has to be scaled back before it reaches this module.
@@ -44,13 +47,13 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Sequence
 
 if TYPE_CHECKING:
     from camera_motion import CameraMotion
 
 MAGIC = b"RAWI"
-VERSION = 2
+VERSION = 3
 
 
 @dataclass
@@ -110,6 +113,7 @@ def encode(
     header: RawHeader,
     frames: List[RawFrame],
     camera: Optional["CameraMotion"] = None,
+    content_times: Optional[Sequence[float]] = None,
 ) -> bytes:
     """The whole stream as bytes.
 
@@ -153,6 +157,13 @@ def encode(
             for k in p.keypoints:
                 out += struct.pack("<fff", k.x, k.y, k.confidence)
     out += _encode_camera(camera)
+    if content_times is None:
+        out += b"\x00"
+    else:
+        if len(content_times) != len(frames):
+            raise ValueError(f"{len(content_times)} content times for {len(frames)} frames")
+        out += b"\x01"
+        out += struct.pack(f"<{len(frames)}d", *content_times)
     return bytes(out)
 
 

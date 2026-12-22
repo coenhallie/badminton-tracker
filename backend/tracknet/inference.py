@@ -18,11 +18,15 @@ import numpy as np
 import torch
 
 from .model import TrackNet, InpaintNet
+from .repeats import Repeats, frame_change, small_grey
 
 # TrackNetV3 constants (from original repo)
 WIDTH = 512
 HEIGHT = 288
 SIGMA = 2.5
+# Every frame is seen by up to four windows. The network is weakest at the ends
+# of a window, where it has motion on one side only.
+WINDOW_STRIDE = 2
 
 
 class TrackNetInference:
@@ -112,6 +116,7 @@ class TrackNetInference:
         progress_callback=None,
         log_callback=None,
         heatmap_callback=None,
+        repeats_callback=None,
     ) -> Dict[int, Dict]:
         """
         Run full TrackNetV3 pipeline on a video.
@@ -127,7 +132,10 @@ class TrackNetInference:
             progress_callback: Optional callable(progress_pct) for batch progress.
             log_callback: Optional callable(message) for step-level logging.
             heatmap_callback: Optional (zero-based index, unfilled heatmap) consumer.
-                The consumer must not retain or mutate the batch.
+                The consumer must not retain or mutate it. Called in order, once for
+                every frame that is not a repeat of its predecessor.
+            repeats_callback: Optional consumer of the `Repeats` found in the video,
+                called once before the first heatmap.
 
         Returns:
             Dict mapping frame_number → {"x": float, "y": float, "visible": bool}
@@ -157,18 +165,19 @@ class TrackNetInference:
         w_scale = orig_w / WIDTH
         h_scale = orig_h / HEIGHT
 
-        # Step 1: Compute median background
-        log(f"[TrackNet] Step 1/3: Computing median background ({max_bg_samples} samples)...")
-        bg_frame = self._compute_median_background(video_path, total_frames, max_bg_samples)
-        log(f"[TrackNet] Step 1/3: Background computation complete")
+        # Step 1: One pass for the background and the repeated frames
+        log(f"[TrackNet] Step 1/3: Scanning background and repeated frames ({max_bg_samples} samples)...")
+        bg_frame, repeats = self._scan(video_path, total_frames, max_bg_samples)
+        repeated = int(repeats.mask.sum())
+        log(f"[TrackNet] Step 1/3: Scan complete ({repeated}/{len(repeats.mask)} repeated frames)")
+        if repeats_callback is not None:
+            repeats_callback(repeats)
 
         # Step 2: Stream frames through TrackNet (no bulk memory allocation)
-        total_sequences = math.ceil(total_frames / self.seq_len)
-        total_batches = math.ceil(total_sequences / batch_size)
-        log(f"[TrackNet] Step 2/3: Streaming GPU inference ({total_frames} frames, {total_batches} batches)...")
+        log(f"[TrackNet] Step 2/3: Streaming GPU inference ({total_frames} frames)...")
         raw_coords = self._run_tracknet_streaming(
             video_path, bg_frame, total_frames, batch_size, progress_callback,
-            log_callback=log, heatmap_callback=heatmap_callback,
+            log_callback=log, heatmap_callback=heatmap_callback, repeats=repeats,
         )
 
         del bg_frame
@@ -199,34 +208,36 @@ class TrackNetInference:
 
         return positions
 
-    def _compute_median_background(
-        self, video_path: str, total_frames: int, max_samples: int
-    ) -> np.ndarray:
-        """Sample frames and compute pixel-wise median for background estimation."""
+    def _scan(self, video_path: str, total_frames: int, max_samples: int) -> Tuple[np.ndarray, Repeats]:
+        """Median background and repeated frames, from one sequential decode.
+
+        Seeking is neither cheaper for the usual few hundred samples nor exact
+        on variable-frame-rate recordings.
+        """
+        wanted = set(np.linspace(0, total_frames - 1, min(total_frames, max_samples), dtype=int).tolist())
         cap = cv2.VideoCapture(video_path)
-        sample_count = min(total_frames, max_samples)
-        # Sample evenly across the video
-        indices = np.linspace(0, total_frames - 1, sample_count, dtype=int)
-        indices = np.unique(indices)
-
-        sampled = []
-        for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+        sampled, changes = [], []
+        last = None
+        while True:
             ret, frame = cap.read()
-            if ret:
-                resized = cv2.resize(frame, (WIDTH, HEIGHT))
-                rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-                sampled.append(rgb)
-
+            if not ret:
+                break
+            grey = small_grey(frame)
+            changes.append(0 if last is None else frame_change(last, grey))
+            if len(changes) - 1 in wanted:
+                sampled.append(self._to_input(frame))
+            last = grey
         cap.release()
 
+        repeats = Repeats.find(changes)
         if not sampled:
-            return np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
-
-        # Compute median in chunks to manage memory
+            return np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8), repeats
         stacked = np.stack(sampled, axis=0)  # (N, H, W, 3)
-        median_bg = np.median(stacked, axis=0).astype(np.uint8)
-        return median_bg
+        return np.median(stacked, axis=0).astype(np.uint8), repeats
+
+    @staticmethod
+    def _to_input(frame: np.ndarray) -> np.ndarray:
+        return cv2.cvtColor(cv2.resize(frame, (WIDTH, HEIGHT)), cv2.COLOR_BGR2RGB)
 
     def _run_tracknet_streaming(
         self,
@@ -237,115 +248,96 @@ class TrackNetInference:
         progress_callback=None,
         log_callback=None,
         heatmap_callback=None,
+        repeats: Optional[Repeats] = None,
     ) -> Dict[int, Dict]:
         """
-        Stream frames from video and run TrackNet inference without loading
-        all frames into memory. Reads seq_len frames at a time, batches them,
-        and runs inference incrementally.
+        Average overlapping windows over the distinct frames of the video.
 
-        This keeps memory usage proportional to batch_size * seq_len instead
-        of total_frames — critical for long videos (e.g. 50k+ frames).
+        Holds one batch of windows at a time, so memory does not grow with the
+        length of the video. A repeated frame takes its predecessor's position.
         """
-        all_coords: Dict[int, Dict] = {}
-        bg_tensor = self._frame_to_tensor(bg_frame)  # (3, H, W)
+        seq = self.seq_len
+        repeated = repeats.mask if repeats is not None else np.zeros(total_frames, bool)
+        real = np.flatnonzero(~repeated)
+        count = len(real)
+        # A frame in the middle of a window is seen moving both in and out.
+        weights = [float(min(j + 1, seq - j)) for j in range(seq)]
+        starts = list(range(0, max(count - seq, 0) + 1, WINDOW_STRIDE))
+        if starts[-1] + seq < count:
+            starts.append(count - seq)
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             raise RuntimeError(f"Cannot open video: {video_path}")
+        source = -1
 
-        total_sequences = math.ceil(total_frames / self.seq_len)
-        total_batches = math.ceil(total_sequences / batch_size)
-        frame_idx = 0
-        batch_count = 0
+        def read(wanted: int) -> torch.Tensor:
+            nonlocal source
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    raise RuntimeError(f"Video ended at frame {source + 1}, expected {wanted}")
+                source += 1
+                if source == wanted:
+                    tensor = self._frame_to_tensor(self._to_input(frame)).to(self.device)
+                    return tensor.half() if self.use_half else tensor
 
-        while True:
-            # Collect batch_size sequences by reading from video
-            batch_seqs: List[List[np.ndarray]] = []
-            batch_indices: List[List[int]] = []
+        background = self._frame_to_tensor(bg_frame).to(self.device)
+        if self.use_half:
+            background = background.half()
+        frames: Dict[int, torch.Tensor] = {}
+        sums: Dict[int, Tuple[torch.Tensor, float]] = {}
+        coords: Dict[int, Dict] = {}
+        loaded = emitted = 0
+        total_batches = math.ceil(len(starts) / batch_size)
+        log_interval = max(1, total_batches // 10)
 
-            for _ in range(batch_size):
-                seq_frames: List[np.ndarray] = []
-                out_indices: List[int] = []
-
-                for _ in range(self.seq_len):
-                    ret, frame = cap.read()
-                    if ret:
-                        resized = cv2.resize(frame, (WIDTH, HEIGHT))
-                        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-                        seq_frames.append(rgb)
-                        out_indices.append(frame_idx)
-                        frame_idx += 1
-                    else:
-                        break
-
-                if not seq_frames:
-                    break
-
-                # Pad incomplete sequence by repeating last frame
-                while len(seq_frames) < self.seq_len:
-                    seq_frames.append(seq_frames[-1])
-
-                batch_seqs.append(seq_frames)
-                batch_indices.append(out_indices)
-
-            if not batch_seqs:
-                break
-
-            # Build input tensors and run inference
-            input_tensors = []
-            for seq in batch_seqs:
-                frame_tensors = [self._frame_to_tensor(f) for f in seq]
-                stacked = torch.cat(frame_tensors, dim=0)  # (seq_len*3, H, W)
+        for batch in range(total_batches if count else 0):
+            windows = starts[batch * batch_size:(batch + 1) * batch_size]
+            while loaded < min(windows[-1] + seq, count):
+                frames[loaded] = read(int(real[loaded]))
+                loaded += 1
+            inputs = []
+            for start in windows:
+                # Only a video shorter than one window needs padding.
+                parts = [frames[min(start + j, count - 1)] for j in range(seq)]
                 if self.bg_mode == "concat":
-                    stacked = torch.cat([bg_tensor, stacked], dim=0)
-                input_tensors.append(stacked)
-
-            batch_tensor = torch.stack(input_tensors).to(self.device)
-            if self.use_half:
-                batch_tensor = batch_tensor.half()
-
+                    parts.insert(0, background)
+                inputs.append(torch.cat(parts, dim=0))
             with torch.no_grad():
-                heatmaps = self.tracknet(batch_tensor)
+                heatmaps = self.tracknet(torch.stack(inputs)).float()
+            for k, start in enumerate(windows):
+                for j in range(min(seq, count - start)):
+                    total, weight = sums.get(start + j, (0., 0.))
+                    sums[start + j] = total + heatmaps[k, j] * weights[j], weight + weights[j]
 
-            # Cast back to fp32 on CPU so connectedComponentsWithStats /
-            # weighted-centroid math stays in fp32 (heatmap thresholding is
-            # sensitive to fp16 quantization at low magnitudes).
-            heatmaps_np = heatmaps.float().cpu().numpy()
-            for seq_idx in range(len(batch_seqs)):
-                out_indices = batch_indices[seq_idx]
-                for hm_idx, fidx in enumerate(out_indices):
-                    hm = heatmaps_np[seq_idx, hm_idx]
-                    coord = self._heatmap_to_coord(hm)
-                    all_coords[fidx] = coord
+            # Later windows start at the next batch: everything before that is final.
+            done = starts[(batch + 1) * batch_size] if batch + 1 < total_batches else count
+            if done > emitted:
+                ready = torch.stack([sums[i][0] / sums[i][1] for i in range(emitted, done)]).cpu().numpy()
+                for i, heat in zip(range(emitted, done), ready):
+                    coords[int(real[i])] = self._heatmap_to_coord(heat)
                     if heatmap_callback is not None:
-                        heatmap_callback(fidx, hm)
+                        heatmap_callback(int(real[i]), heat)
+                    del sums[i], frames[i]
+                emitted = done
 
-            batch_count += 1
-            frames_processed = min(frame_idx, total_frames)
-            pct = batch_count / total_batches * 100 if total_batches > 0 else 100
-
+            pct = (batch + 1) / total_batches * 100
             if progress_callback and total_batches > 1:
                 try:
                     progress_callback(pct)
                 except Exception:
                     pass
-
-            # Log progress every 10% or every 5 batches for shorter videos
-            log_interval = max(1, total_batches // 10)
-            if log_callback and (batch_count % log_interval == 0 or batch_count == total_batches):
-                try:
-                    log_callback(f"[TrackNet] Step 2/3: Batch {batch_count}/{total_batches} — {frames_processed}/{total_frames} frames ({pct:.0f}%)")
-                except Exception:
-                    pass
-
+            if log_callback and ((batch + 1) % log_interval == 0 or batch + 1 == total_batches):
+                log_callback(f"[TrackNet] Step 2/3: Batch {batch + 1}/{total_batches} - "
+                             f"{emitted}/{count} distinct frames ({pct:.0f}%)")
         cap.release()
 
-        # Fill in any frames not predicted
+        for i in np.flatnonzero(repeated):
+            coords[int(i)] = dict(coords[int(i) - 1])
         for i in range(total_frames):
-            if i not in all_coords:
-                all_coords[i] = {"x": 0.0, "y": 0.0, "visible": False}
-
-        return all_coords
+            coords.setdefault(i, {"x": 0.0, "y": 0.0, "visible": False})
+        return coords
 
     def _run_inpaintnet(
         self, coords: Dict[int, Dict], total_frames: int, log_callback=None,

@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from .evidence import camera_step, court_bounds, heatmap_peaks, main_view, net_span, transients
+from tracknet.repeats import Repeats
 from .streaks import measure_streaks
 from .selector import select
 
@@ -18,6 +19,9 @@ class ShuttleTracker:
 
     Failure here must not abort the legacy pipeline. Reject partial data instead of
     shifting IDs, filling from InpaintNet or assuming constant frame rate.
+
+    Repeated pictures are dropped before anything is measured, so evidence is held
+    per real picture. Callers only ever see source frame numbers.
     """
     def __init__(self, count, width, height, fps):
         if not 5 <= count <= 300_000 or min(width, height) <= 0 or not 12 <= fps <= 65:
@@ -30,7 +34,12 @@ class ShuttleTracker:
         self.streaks = np.zeros((count, 4, 3), np.float32)
         self.boxes = np.zeros((count, 6, 3), np.float32)
         self.spots = np.zeros((count, 20, 3), np.float32)
+        self.source_times = np.empty(count, np.float64)
         self.times = np.empty(count, np.float64)
+        # When each source frame's picture was taken. None without repeated frames.
+        self.content_times = None
+        self.repeats = Repeats.none(count)
+        self.picture = np.arange(count)
         self.changes = np.zeros(count, np.float32)
         self.thumbs = np.empty((count, 18, 32), np.uint8)
         self.camera = np.empty((count, 3, 3))
@@ -40,15 +49,30 @@ class ShuttleTracker:
         self.recent = deque(maxlen=5)
         self.kernel = np.ones((3, 3), np.uint8)
 
+    def repeated(self, repeats):
+        """Which source frames show the previous picture again. Call before any evidence."""
+        if self.error:
+            return
+        if len(repeats.mask) != self.count or self.heatmaps or self.frames:
+            self.error = f'Repeated frames do not match the video ({len(repeats.mask)}/{self.count})'
+            return
+        self.repeats = repeats
+        self.picture = np.cumsum(~repeats.mask) - 1
+
+    @property
+    def pictures(self):
+        return int(self.count - self.repeats.mask.sum())
+
     def heatmap(self, i, heat):
         if self.error:
             return
         try:
-            if i != self.heatmaps or i >= self.count or heat.shape != (288, 512):
+            if (i >= self.count or self.repeats.mask[i] or self.picture[i] != self.heatmaps
+                    or heat.shape != (288, 512)):
                 raise ValueError('Unexpected TrackNet frame or dimensions')
             points = heatmap_peaks(heat)
             if points:
-                self.peaks[i, :len(points)] = points
+                self.peaks[self.heatmaps, :len(points)] = points
             self.heatmaps += 1
         except Exception as exc:
             self.error = f'heatmap {i}: {exc}'
@@ -59,8 +83,13 @@ class ShuttleTracker:
         try:
             if i != self.frames or i >= self.count or image.shape[:2] != (self.height, self.width):
                 raise ValueError('Unexpected video frame or dimensions')
-            if not math.isfinite(timestamp) or timestamp < 0 or (i and timestamp <= self.times[i-1]):
+            if not math.isfinite(timestamp) or timestamp < 0 or (i and timestamp <= self.source_times[i-1]):
                 raise ValueError('Non-increasing presentation time')
+            self.source_times[i] = timestamp
+            self.frames += 1
+            if self.repeats.mask[i]:
+                return
+            i = int(self.picture[i])
             self.times[i] = timestamp
             used = 0
             for box in sorted(detections, key=lambda b: -b['confidence']):
@@ -100,34 +129,40 @@ class ShuttleTracker:
                 bright = transients(self.recent)
                 if bright:
                     self.spots[i-2, :len(bright)] = bright
-            self.frames += 1
         except Exception as exc:
             self.error = f'detection {i}: {exc}'
 
     def finish(self, marks):
         if self.error:
             return None
-        if self.heatmaps != self.count or self.frames != self.count:
-            self.error = f'Frame counts disagree ({self.heatmaps}/{self.frames}/{self.count})'
+        n = self.pictures
+        if self.heatmaps != n or self.frames != self.count:
+            self.error = f'Frame counts disagree ({self.heatmaps}/{n}, {self.frames}/{self.count})'
             return None
         try:
-            step = float(np.median(np.diff(self.times)))
+            clock = self.repeats.clock(self.source_times)
+            times = clock[~self.repeats.mask]
+            step = float(np.median(np.diff(times)))
             if not 1/70 <= step <= 1/10:
                 raise ValueError('Unexpected presentation clock')
             marked_at = (marks or {}).get('marked_at_s')
-            anchor = np.searchsorted(self.times, float(marked_at)) if marked_at is not None else None
-            view = main_view(self.thumbs, self.changes, step, anchor)
-            moving = self.moving > .10*self.count
+            anchor = np.searchsorted(times, float(marked_at)) if marked_at is not None else None
+            view = main_view(self.thumbs[:n], self.changes[:n], step, anchor)
+            moving = self.moving > .10*n
             # A fixed horizontal crop would discard real flights when the phone pans.
             bounds = (0., 1.) if moving else court_bounds(marks, self.width)
-            camera = self.camera if moving else np.empty(0)
-            cache = dict(time=self.times, changes=self.changes, view=view, camera=camera,
-                         net=None if moving else net_span(marks, self.width), streaks=self.streaks,
-                         tracknet=self.peaks, yolo=self.boxes, transients=self.spots, bounds=bounds)
-            result = positions(select(cache), self.width, self.height)
-            for i, point in result.items():
+            camera = self.camera[:n] if moving else np.empty(0)
+            cache = dict(time=times, changes=self.changes[:n], view=view, camera=camera,
+                         net=None if moving else net_span(marks, self.width), streaks=self.streaks[:n],
+                         tracknet=self.peaks[:n], yolo=self.boxes[:n], transients=self.spots[:n], bounds=bounds)
+            selected = positions(select(cache), self.width, self.height)
+            result = {}
+            for i in range(self.count):
+                point = result[i] = dict(selected[int(self.picture[i])])
                 if point['visible']:
-                    point['timestamp'] = float(self.times[i])
+                    point['timestamp'] = float(self.source_times[i])
+            if self.repeats.mask.any():
+                self.content_times = clock
             return result
         except Exception as exc:
             self.error = f'selection: {exc}'

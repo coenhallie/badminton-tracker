@@ -2320,6 +2320,7 @@ async def _run_tracknet_pass(
             batch_size=32,
             log_callback=tracknet_log,
             heatmap_callback=shuttle_tracker.heatmap if shuttle_tracker is not None else None,
+            repeats_callback=shuttle_tracker.repeated if shuttle_tracker is not None else None,
         )
         tracknet_available = True
 
@@ -4914,6 +4915,7 @@ async def _process_video_worker(
             shuttle_tracker=shuttle_tracker,
         )
         selected = None
+        content_times = None
         if shuttle_tracker is not None:
             selected = await asyncio.to_thread(shuttle_tracker.finish, selector_marks)
             if selected is None:
@@ -4926,6 +4928,7 @@ async def _process_video_worker(
                     f"{sum(p['visible'] for p in selected.values())}/{len(selected)} frames",
                     "info", "model",
                 )
+                content_times = shuttle_tracker.content_times
             del shuttle_tracker
         loop_time = time.time() - phase_start
         mem_mb = get_memory_mb()
@@ -5080,6 +5083,9 @@ async def _process_video_worker(
                 str(i): point for i, point in shuttle_positions.items() if point["visible"]
             }
             phase1_results["shuttle_positions"] = selected
+            if content_times is not None:
+                # Repeated pictures, for the phones' flight solver.
+                phase1_results["content_times"] = [round(float(t), 6) for t in content_times]
             del selected
 
         await send_log("Serializing Phase 1 results to JSON...", "info", "processing")
@@ -5727,6 +5733,7 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
         # mutate the shot signal. Retain version metadata for a Phase 2 retry.
         replay_shuttles = phase1_results.get("replay_shuttles")
         replay_boxes = tracking_state.get("replay_boxes", {})
+        content_times = None
         model_version = f"cloud:{POSE_MODEL_NAME}:{WORKER_REVISION}"
         if phase1_results.get("shuttle_tracking"):
             try:
@@ -5735,6 +5742,7 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
                 if selected_track is not None:
                     replay_shuttles, replay_boxes = replay_sources(selected_track, replay_boxes, width, height)
                     model_version += f":{VERSION}"
+                    content_times = phase1_results.get("content_times")
             except Exception as exc:
                 await send_log(f"Using original replay observations: {exc}", "warning", "model")
         try:
@@ -5749,7 +5757,9 @@ async def _process_analytics_worker(video_id: str) -> Dict[str, Any]:
                 replay_shuttles=replay_shuttles,
                 replay_boxes=replay_boxes,
             )
-            pose_blob = encode_raw_inference(pose_header, pose_frames, camera=pose_camera)
+            pose_blob = encode_raw_inference(
+                pose_header, pose_frames, camera=pose_camera, content_times=content_times,
+            )
             poses_frame_count = len(pose_frames)
             pose_blob_mb = len(pose_blob) / (1024 * 1024)
             pose_candidate = f"{owner_id_holder['owner_id']}/{video_id}/{POSES_ARTIFACT_NAME}"

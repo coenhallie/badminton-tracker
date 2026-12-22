@@ -123,7 +123,7 @@ class TrackingTests(unittest.TestCase):
             writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*'MJPG'), 30, (96, 64))
             self.assertTrue(writer.isOpened())
             for i in range(19):
-                writer.write(np.full((64, 96, 3), i, np.uint8))
+                writer.write(np.full((64, 96, 3), 13*i, np.uint8))
             writer.release()
             inference = TrackNetInference('cpu')
             inference.tracknet = FakeNet()
